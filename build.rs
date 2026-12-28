@@ -100,8 +100,10 @@ fn compress_if_needed(src: &Path, out_dir: &Path, name: &str, level: i32) -> Str
 
     let tmp_path = out_dir.join(format!("{name}.zst.tmp"));
     let reader = BufReader::with_capacity(256 * 1024, File::open(src).expect("open source binary"));
-    let writer =
-        BufWriter::with_capacity(256 * 1024, File::create(&tmp_path).expect("create temp zst"));
+    let writer = BufWriter::with_capacity(
+        256 * 1024,
+        File::create(&tmp_path).expect("create temp zst"),
+    );
     zstd::stream::copy_encode(reader, writer, level)
         .unwrap_or_else(|e| panic!("zstd compress {}: {e}", src.display()));
 

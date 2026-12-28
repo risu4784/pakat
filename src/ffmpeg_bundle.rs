@@ -1,11 +1,10 @@
-#[cfg(any(feature = "bundled-ffmpeg", test))]
-use std::path::{Path, PathBuf};
-#[cfg(any(feature = "bundled-ffmpeg", test))]
 use std::fmt::Write as _;
 #[cfg(any(feature = "bundled-ffmpeg", test))]
 use std::fs::{self, File, OpenOptions};
 #[cfg(any(feature = "bundled-ffmpeg", test))]
 use std::io::{self, Read, Write};
+#[cfg(any(feature = "bundled-ffmpeg", test))]
+use std::path::{Path, PathBuf};
 #[cfg(any(feature = "bundled-ffmpeg", test))]
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(any(feature = "bundled-ffmpeg", test))]
@@ -84,10 +83,10 @@ pub fn cache_base_dir() -> Result<PathBuf> {
     {
         let local_app_data = std::env::var_os("LOCALAPPDATA")
             .filter(|v| !v.is_empty())
-            .context("LOCALAPPDATA environment variable is not set; cannot extract bundled FFmpeg.")?;
-        Ok(PathBuf::from(local_app_data)
-            .join("Pakat")
-            .join("ffmpeg"))
+            .context(
+                "LOCALAPPDATA environment variable is not set; cannot extract bundled FFmpeg.",
+            )?;
+        Ok(PathBuf::from(local_app_data).join("Pakat").join("ffmpeg"))
     }
     #[cfg(not(windows))]
     {
@@ -123,8 +122,7 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(to_hex(&hasher.finalize()))
 }
 
-#[cfg(any(feature = "bundled-ffmpeg", test))]
-fn to_hex(bytes: &[u8]) -> String {
+pub(crate) fn to_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         let _ = write!(&mut out, "{b:02x}");
@@ -183,10 +181,7 @@ fn create_unique_temp_file(dir: &Path, file_name: &str) -> Result<(PathBuf, File
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
                 return Err(err).with_context(|| {
-                    format!(
-                        "Failed to create temporary file '{}'",
-                        temp_path.display()
-                    )
+                    format!("Failed to create temporary file '{}'", temp_path.display())
                 });
             }
         }
@@ -410,7 +405,10 @@ mod tests {
         let paths = extract_bundle(dir.path(), "abcdef0123456789", &[spec]).expect("extract ok");
         assert_eq!(paths.len(), 1);
         let dest = &paths[0];
-        assert_eq!(dest, &dir.path().join("abcdef0123456789").join("ffmpeg.exe"));
+        assert_eq!(
+            dest,
+            &dir.path().join("abcdef0123456789").join("ffmpeg.exe")
+        );
         assert_eq!(fs::read(dest).expect("read extracted"), payload);
         assert_eq!(sha256_file(dest).expect("hash extracted"), expected_hash);
         assert!(list_temp_files(dest.parent().unwrap()).is_empty());
@@ -465,7 +463,10 @@ mod tests {
         let recovered = extract_single_binary(dir.path(), &spec).expect("recover ok");
         assert_eq!(recovered, dest);
         assert_eq!(fs::read(&recovered).expect("read recovered"), payload);
-        assert_eq!(sha256_file(&recovered).expect("hash recovered"), expected_hash);
+        assert_eq!(
+            sha256_file(&recovered).expect("hash recovered"),
+            expected_hash
+        );
         assert!(list_temp_files(dir.path()).is_empty());
     }
 

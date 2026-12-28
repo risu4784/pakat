@@ -125,16 +125,18 @@ pub fn calculate_bitrate(
     let net_kbps = total_kbps - audio_kbps;
     let video_kbps = net_kbps * CONTAINER_HEADROOM_FACTOR;
 
-    if video_kbps <= 0.0 {
-        let min_audio_mb = (audio_kbps * duration_secs) / 8192.0;
+    if video_kbps < 1.0 {
         bail!(
-            "Target size ({target_mb:.2} MB) is too small for {duration} with {audio_kbps:.0} kbps audio (audio alone needs ~{min_audio_mb:.2} MB).",
-            duration = format_duration(duration_secs)
+            "Target is too small for {} with {audio_kbps:.0} kbps audio. Allow at least 1 kbps for video.",
+            format_duration(duration_secs)
         );
     }
 
+    if !video_kbps.is_finite() || video_kbps > u32::MAX as f64 {
+        bail!("Target size is too large for this duration.");
+    }
     let headroom_kbps = net_kbps - video_kbps;
-    let video_kbps_rounded = video_kbps.floor().max(1.0) as u32;
+    let video_kbps_rounded = video_kbps.floor() as u32;
     let is_very_low = video_kbps < LOW_VIDEO_BITRATE_WARN_KBPS;
 
     Ok(BitratePlan {
@@ -199,19 +201,87 @@ pub fn format_bytes_mb(bytes: u64) -> String {
     format!("{mb:.2} MB")
 }
 
-/// Checks whether a parsed target size string is a valid positive finite number.
-pub fn parse_target_mb(raw: &str) -> Option<f64> {
-    let val = raw.trim().parse::<f64>().ok()?;
-    if val.is_finite() && val > 0.0 {
-        Some(val)
-    } else {
-        None
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    Percentage,
+    Size,
+}
+
+pub fn parse_target_mb(raw: &str) -> Result<f64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("Enter a positive whole number of MB using digits only.");
     }
+    let mb = raw
+        .parse::<u32>()
+        .map_err(|_| anyhow::anyhow!("Size is too large."))?;
+    if mb == 0 {
+        bail!("Enter at least 1 MB.");
+    }
+    Ok(f64::from(mb))
+}
+
+pub fn percentage_mb(bytes: u64, percent: u8, duration: f64, trim: Trim) -> Result<f64> {
+    trim.validate(duration)?;
+    if !(1..=99).contains(&percent) || bytes == 0 {
+        bail!("Percentage needs a known source size and a value from 1 to 99%.");
+    }
+    // A full trim can be a fraction of a millisecond shorter than the probed duration.
+    let fraction = if trim == Trim::full(duration) {
+        1.0
+    } else {
+        trim.seconds() / duration
+    };
+    Ok(bytes as f64 / 1_048_576.0 * f64::from(percent) / 100.0 * fraction)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn size_requires_positive_whole_mb_and_encodable_rate() {
+        for raw in [
+            "",
+            " 1",
+            "1 ",
+            "-1",
+            "+1",
+            "1.0",
+            "1e2",
+            "2MB",
+            "NaN",
+            "0",
+            "000",
+            "4294967296",
+            "18446744073709551616",
+        ] {
+            assert!(parse_target_mb(raw).is_err(), "{raw}");
+        }
+        assert_eq!(parse_target_mb("025").unwrap(), 25.0);
+        assert!(calculate_bitrate(1.0, 8192.0, 0.0).is_err());
+        assert!(calculate_bitrate(1.0, 64.0, 128.0).is_err());
+        assert!(calculate_bitrate(u32::MAX as f64, 1.0, 0.0).is_err());
+    }
+
+    #[test]
+    fn percentage_scales_by_source_bytes_and_selected_time() {
+        let bytes = 100 * 1024 * 1024;
+        let trim = Trim {
+            start_ms: 2500,
+            end_ms: 5000,
+        };
+        assert_eq!(percentage_mb(bytes, 50, 10.0, trim).unwrap(), 12.5);
+        for pct in [1, 99] {
+            assert_eq!(
+                percentage_mb(bytes, pct, 10.0001, Trim::full(10.0001)).unwrap(),
+                f64::from(pct)
+            );
+        }
+        for pct in [0, 100] {
+            assert!(percentage_mb(bytes, pct, 10.0, trim).is_err());
+        }
+        assert!(percentage_mb(0, 50, 10.0, trim).is_err());
+    }
 
     #[test]
     fn validates_trim_boundaries_and_format() {

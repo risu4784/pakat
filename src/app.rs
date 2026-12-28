@@ -7,26 +7,29 @@ use std::time::Duration;
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
 
 use crate::calc::{
-    Trim, calculate_bitrate, format_bytes_mb, format_duration, format_eta, parse_target_mb,
-    timestamp,
+    Method, Trim, format_bytes_mb, format_duration, format_eta, parse_target_mb, timestamp,
 };
 use crate::ffmpeg::{
     AudioMode, EncodeHandle, EncodeJob, EncodeSettings, Encoder, EncoderEvent, Resolution,
     ToolAvailability, VideoMetadata, probe_video, spawn_check_tools, spawn_encode_batch,
 };
 use crate::ffmpeg_bundle;
+use crate::playback::Player;
 
 const MAX_LOG_LINES: usize = 500;
 const MAX_COMMAND_LOGS: usize = 50;
-const PRESET_SIZES_MB: [f64; 4] = [8.0, 25.0, 50.0, 100.0];
 
 const ACCENT: Color32 = Color32::from_rgb(56, 152, 255);
 const SUCCESS: Color32 = Color32::from_rgb(76, 195, 138);
 const WARNING: Color32 = Color32::from_rgb(245, 180, 65);
 const DANGER: Color32 = Color32::from_rgb(235, 87, 87);
-const MUTED: Color32 = Color32::from_rgb(155, 162, 175);
-const CARD_BG: Color32 = Color32::from_rgb(28, 31, 38);
-const CARD_BORDER: Color32 = Color32::from_rgb(48, 53, 64);
+fn muted(ui: &egui::Ui) -> Color32 {
+    if ui.visuals().dark_mode {
+        Color32::from_rgb(155, 162, 175)
+    } else {
+        Color32::from_rgb(78, 86, 99)
+    }
+}
 
 #[derive(Debug, Clone)]
 enum FileStatus {
@@ -46,8 +49,7 @@ struct Preview {
 }
 
 impl Preview {
-    fn show(&self, ui: &mut egui::Ui) {
-        let size = Vec2::new(112.0, 63.0);
+    fn show(&self, ui: &mut egui::Ui, size: Vec2) {
         if let Some(texture) = &self.texture {
             ui.image((texture.id(), size));
         } else {
@@ -58,7 +60,7 @@ impl Preview {
                 egui::Align2::CENTER_CENTER,
                 "No preview",
                 egui::FontId::proportional(12.0),
-                MUTED,
+                muted(ui),
             );
         }
     }
@@ -165,6 +167,7 @@ pub struct PakatApp {
     queue: Vec<QueueItem>,
     next_id: u64,
     selected: Option<u64>,
+    player: Player,
     preview_rx: Option<mpsc::Receiver<PreviewResult>>,
     progress: LiveProgress,
 
@@ -175,12 +178,17 @@ pub struct PakatApp {
 
     commands_log: VecDeque<String>,
     stderr_log: VecDeque<String>,
-    target_mb_text: String,
-    show_about: bool,
+    options_open: bool,
+    tab: OptionsTab,
+    theme: egui::ThemePreference,
+    theme_error: Option<String>,
+    updates: crate::updates::Updates,
+    first_frame: bool,
 }
 
 impl Drop for PakatApp {
     fn drop(&mut self) {
+        self.player.pause();
         if let Some(mut handle) = self.encode_handle.take() {
             handle.shutdown();
         }
@@ -189,11 +197,12 @@ impl Drop for PakatApp {
 
 impl PakatApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let theme = load_theme();
         configure_visuals(&cc.egui_ctx);
+        cc.egui_ctx.set_theme(theme);
 
         let (probe_tx, probe_rx) = mpsc::channel();
         let settings = EncodeSettings::default();
-        let target_mb_text = format!("{}", settings.target_mb);
 
         let ctx_clone = cc.egui_ctx.clone();
         let tools_rx = spawn_check_tools(Arc::new(move || ctx_clone.request_repaint()));
@@ -205,6 +214,7 @@ impl PakatApp {
             queue: Vec::new(),
             next_id: 0,
             selected: None,
+            player: Player::default(),
             preview_rx: None,
             progress: LiveProgress::default(),
             probe_tx,
@@ -212,8 +222,12 @@ impl PakatApp {
             encode_handle: None,
             commands_log: VecDeque::new(),
             stderr_log: VecDeque::new(),
-            target_mb_text,
-            show_about: false,
+            options_open: false,
+            tab: OptionsTab::General,
+            theme,
+            theme_error: None,
+            updates: Default::default(),
+            first_frame: true,
         }
     }
 
@@ -232,7 +246,7 @@ impl PakatApp {
     }
 
     fn add_files(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
-        if self.is_encoding() {
+        if self.is_encoding() || self.updates.installing {
             return;
         }
         for path in paths {
@@ -378,19 +392,21 @@ impl PakatApp {
         }
     }
 
-    // Keep at most one decoder active. Removed items and obsolete seeks have no backlog.
+    // Serialize still-frame requests and coalesce intermediate seeks during a drag.
     fn poll_previews(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.preview_rx {
             match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => return,
                 Ok(msg) => {
                     if let Some(item) = self.queue.iter_mut().find(|i| i.id == msg.id)
-                        && item.previews[msg.point].requested == Some(msg.ms)
-                        && let Some(rgb) = msg.pixels
+                        && (item.previews[msg.point].requested == Some(msg.ms)
+                            || item.previews[msg.point].requested.is_none())
                     {
-                        let image = egui::ColorImage::from_rgb(crate::ffmpeg::PREVIEW_SIZE, &rgb);
-                        item.previews[msg.point].texture =
-                            Some(ctx.load_texture("video preview", image, Default::default()));
+                        item.previews[msg.point].texture = msg.pixels.map(|rgb| {
+                            let image =
+                                egui::ColorImage::from_rgb(crate::ffmpeg::PREVIEW_SIZE, &rgb);
+                            ctx.load_texture("video preview", image, Default::default())
+                        });
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {}
@@ -400,7 +416,13 @@ impl PakatApp {
         let Some(tool) = self.tools.ffmpeg_path.clone() else {
             return;
         };
-        for item in &mut self.queue {
+        // Prioritize the two visible trim points over other rows' thumbnails.
+        let selected = self.queue.iter().position(|i| Some(i.id) == self.selected);
+        for idx in selected
+            .into_iter()
+            .chain((0..self.queue.len()).filter(|i| Some(*i) != selected))
+        {
+            let item = &mut self.queue[idx];
             let Ok(trim) = item.trim() else { continue };
             for (point, ms) in [trim.start_ms, trim.end_ms].into_iter().enumerate() {
                 if point == 1 && Some(item.id) != self.selected {
@@ -411,7 +433,7 @@ impl PakatApp {
                     continue;
                 }
                 preview.requested = Some(ms);
-                preview.texture = None;
+
                 let path = item.path.clone();
                 let id = item.id;
                 let ctx = ctx.clone();
@@ -603,7 +625,11 @@ impl PakatApp {
         let Some(ffmpeg_path) = self.tools.ffmpeg_path.clone() else {
             return;
         };
-        if self.is_encoding() || !self.tools.ffmpeg_ok {
+        if self.updates.installing
+            || self.is_encoding()
+            || !self.tools.ffmpeg_ok
+            || self.validate_targets().is_err()
+        {
             return;
         }
 
@@ -619,6 +645,7 @@ impl PakatApp {
             return;
         }
 
+        self.player.pause();
         self.commands_log.clear();
         self.stderr_log.clear();
         self.progress = LiveProgress {
@@ -649,17 +676,17 @@ impl PakatApp {
                 RichText::new("Pakat")
                     .size(22.0)
                     .strong()
-                    .color(Color32::WHITE),
+                    .color(ui.visuals().strong_text_color()),
             );
             ui.label(
                 RichText::new("Target-size video compressor")
                     .size(13.0)
-                    .color(MUTED),
+                    .color(muted(ui)),
             );
 
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("About").clicked() {
-                    self.show_about = true;
+                if ui.button("Options").clicked() {
+                    self.options_open = true;
                 }
 
                 let checking = self.tools_rx.is_some();
@@ -671,9 +698,10 @@ impl PakatApp {
                 } else {
                     "Re-check"
                 };
-                if ui
-                    .add_enabled(!checking, egui::Button::new(check_btn_label))
-                    .clicked()
+                if !self.tools.all_present()
+                    && ui
+                        .add_enabled(!checking, egui::Button::new(check_btn_label))
+                        .clicked()
                 {
                     self.recheck_tools(ctx);
                 }
@@ -682,13 +710,13 @@ impl PakatApp {
                     if cfg!(feature = "bundled-ffmpeg") {
                         (WARNING, "Preparing encoder...")
                     } else {
-                        (MUTED, "Checking ffmpeg...")
+                        (muted(ui), "Checking ffmpeg...")
                     }
                 } else if self.tools.all_present() {
                     if cfg!(feature = "bundled-ffmpeg") {
                         (SUCCESS, "Bundled encoder ready")
                     } else {
-                        (SUCCESS, "ffmpeg & ffprobe ready")
+                        (SUCCESS, "System encoder ready")
                     }
                 } else if cfg!(feature = "bundled-ffmpeg") {
                     (DANGER, "Encoder setup failed")
@@ -696,23 +724,13 @@ impl PakatApp {
                     (DANGER, "Missing dependencies")
                 };
 
-                let status_resp = ui.label(RichText::new(status_text).color(dot_color).size(12.5));
-                if self.tools.all_present() {
-                    let tooltip = format!(
-                        "{}\n{}",
-                        self.tools
-                            .ffmpeg_version
-                            .as_deref()
-                            .unwrap_or("ffmpeg detected"),
-                        self.tools
-                            .ffprobe_version
-                            .as_deref()
-                            .unwrap_or("ffprobe detected"),
-                    );
-                    status_resp.on_hover_text(tooltip);
+                if !self.tools.all_present() {
+                    ui.label(RichText::new(status_text).color(dot_color).size(12.5));
                 }
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
-                ui.painter().circle_filled(rect.center(), 4.0, dot_color);
+                let (rect, response) =
+                    ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::hover());
+                ui.painter().circle_filled(rect.center(), 4.5, dot_color);
+                response.on_hover_text(status_text);
             });
         });
 
@@ -768,8 +786,8 @@ impl PakatApp {
         } else if !self.tools.checked && cfg!(feature = "bundled-ffmpeg") {
             ui.add_space(6.0);
             Frame::new()
-                .fill(Color32::from_rgb(36, 40, 50))
-                .stroke(Stroke::new(1.0, CARD_BORDER))
+                .fill(ui.visuals().faint_bg_color)
+                .stroke(Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color))
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
@@ -780,7 +798,7 @@ impl PakatApp {
                             RichText::new(
                                 "Preparing encoder... verifying/extracting bundled ffmpeg and ffprobe.",
                             )
-                            .color(Color32::from_rgb(220, 226, 236))
+                            .color(ui.visuals().text_color())
                             .size(12.5),
                         );
                     });
@@ -790,14 +808,15 @@ impl PakatApp {
 
     fn render_drop_zone_and_queue(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let encoding = self.is_encoding();
+        let previous = self.selected;
 
-        card_frame().show(ui, |ui| {
+        card_frame(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Input Videos").strong().size(14.5));
                 ui.label(
                     RichText::new(format!("({})", self.queue.len()))
-                        .color(MUTED)
+                        .color(muted(ui))
                         .size(13.0),
                 );
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -810,6 +829,7 @@ impl PakatApp {
                     {
                         self.queue.clear();
                         self.selected = None;
+                        self.player.seek(0, false);
                         self.progress = LiveProgress::default();
                     }
                     if ui
@@ -833,7 +853,7 @@ impl PakatApp {
 
             if self.queue.is_empty() {
                 Frame::new()
-                    .fill(Color32::from_rgb(22, 25, 31))
+                    .fill(ui.visuals().panel_fill)
                     .stroke(Stroke::new(1.0, Color32::from_rgb(66, 74, 90)))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::symmetric(16, 28))
@@ -843,13 +863,13 @@ impl PakatApp {
                             ui.label(
                                 RichText::new("Drop one or more video files here")
                                     .size(15.0)
-                                    .color(Color32::from_rgb(220, 226, 236)),
+                                    .color(ui.visuals().text_color()),
                             );
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new("or click \"+ Add Videos...\" above")
                                     .size(12.5)
-                                    .color(MUTED),
+                                    .color(muted(ui)),
                             );
                         });
                     });
@@ -870,12 +890,22 @@ impl PakatApp {
                     edit.apply(&mut self.queue, &mut self.selected);
                     self.progress = LiveProgress::default();
                 }
+                if self.selected != previous {
+                    self.player.seek(0, false);
+                }
                 if let Some(item) = self
                     .queue
                     .iter_mut()
                     .find(|i| Some(i.id) == self.selected && i.metadata.is_some())
                 {
-                    render_trim(ui, item, encoding, &mut self.progress);
+                    render_trim(
+                        ui,
+                        item,
+                        encoding,
+                        &mut self.progress,
+                        &mut self.player,
+                        self.tools.ffmpeg_path.as_ref(),
+                    );
                 }
             }
         });
@@ -887,16 +917,20 @@ impl PakatApp {
         let count = self.queue.len();
         let selected = self.selected == Some(item.id);
         let frame = Frame::new()
-            .fill(Color32::from_rgb(22, 25, 31))
+            .fill(ui.visuals().panel_fill)
             .stroke(Stroke::new(
                 1.0,
-                if selected { ACCENT } else { CARD_BORDER },
+                if selected {
+                    ACCENT
+                } else {
+                    ui.visuals().widgets.noninteractive.bg_stroke.color
+                },
             ))
             .corner_radius(6)
             .inner_margin(8);
         let row = frame.show(ui, |ui| {
             ui.horizontal(|ui| {
-                item.previews[0].show(ui);
+                item.previews[0].show(ui, Vec2::new(112.0, 63.0));
                 ui.vertical(|ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
@@ -933,8 +967,8 @@ impl PakatApp {
                                 action = Some(QueueEdit::Move(idx, idx - 1));
                             }
                             let (label, color) = match &item.status {
-                                FileStatus::WaitingForEncoder => ("Preparing", MUTED),
-                                FileStatus::Probing => ("Probing", MUTED),
+                                FileStatus::WaitingForEncoder => ("Preparing", muted(ui)),
+                                FileStatus::Probing => ("Probing", muted(ui)),
                                 FileStatus::Queued => ("Queued", ACCENT),
                                 FileStatus::Encoding => ("Encoding", WARNING),
                                 FileStatus::Done { .. } => ("Done", SUCCESS),
@@ -967,9 +1001,8 @@ impl PakatApp {
     fn render_settings(&mut self, ui: &mut egui::Ui) {
         let encoding = self.is_encoding();
         let is_rewrap = self.settings.encoder.is_rewrap();
-        let valid_target = self.has_valid_target_size();
 
-        card_frame().show(ui, |ui| {
+        card_frame(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
                 RichText::new("Shared compression settings")
@@ -982,39 +1015,65 @@ impl PakatApp {
                 .num_columns(2)
                 .spacing([18.0, 10.0])
                 .show(ui, |ui| {
-                    ui.label("Target File Size (MB):");
+                    ui.label("Compression method");
                     ui.add_enabled_ui(!encoding && !is_rewrap, |ui| {
                         ui.horizontal(|ui| {
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.target_mb_text)
-                                    .desired_width(72.0)
-                                    .hint_text("25"),
+                            ui.selectable_value(
+                                &mut self.settings.method,
+                                Method::Percentage,
+                                "Percentage",
                             );
-                            if resp.changed()
-                                && let Some(val) = parse_target_mb(&self.target_mb_text)
-                            {
-                                self.settings.target_mb = val;
-                            }
-                            ui.label("MB");
-                            ui.add_space(6.0);
-                            for preset in PRESET_SIZES_MB {
-                                let selected = (self.settings.target_mb - preset).abs() < 0.01;
-                                if ui
-                                    .selectable_label(selected, format!("{preset:.0} MB"))
-                                    .clicked()
-                                {
-                                    self.settings.target_mb = preset;
-                                    self.target_mb_text = format!("{preset:.0}");
-                                }
-                            }
-                            if !valid_target {
-                                ui.label(
-                                    RichText::new("Enter a value > 0").size(11.5).color(DANGER),
-                                );
-                            }
+                            ui.selectable_value(
+                                &mut self.settings.method,
+                                Method::Size,
+                                "Size (MB)",
+                            );
                         });
                     });
                     ui.end_row();
+                    if !is_rewrap {
+                        ui.label("");
+                        ui.add_enabled_ui(!encoding, |ui| {
+                            ui.horizontal_wrapped(|ui| match self.settings.method {
+                                Method::Size => {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.settings.size_mb)
+                                            .desired_width(80.0)
+                                            .hint_text("25"),
+                                    );
+                                    ui.label("MB");
+                                    for preset in ["8", "25", "50", "100"] {
+                                        if ui
+                                            .selectable_label(
+                                                self.settings.size_mb == preset,
+                                                format!("{preset} MB"),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.settings.size_mb = preset.into();
+                                        }
+                                    }
+                                }
+                                Method::Percentage => {
+                                    ui.add(
+                                        egui::Slider::new(&mut self.settings.percent, 1..=99)
+                                            .suffix("%"),
+                                    );
+                                    if let Some(item) =
+                                        self.queue.iter().find(|i| Some(i.id) == self.selected)
+                                        && let (Some(meta), Ok(trim)) =
+                                            (&item.metadata, item.trim())
+                                        && let Ok(size) = self.settings.target_mb(meta, trim)
+                                    {
+                                        ui.label(format!("Estimated output  {size:.3} MB"));
+                                    } else {
+                                        ui.weak("Select a valid clip to estimate size");
+                                    }
+                                }
+                            });
+                        });
+                        ui.end_row();
+                    }
 
                     ui.label("Encoder:");
                     ui.add_enabled_ui(!encoding, |ui| {
@@ -1054,7 +1113,7 @@ impl PakatApp {
                         ui.label(
                             RichText::new("1-pass VBR (NVENC uses -rc vbr -b:v -maxrate -bufsize)")
                                 .size(12.0)
-                                .color(MUTED),
+                                .color(muted(ui)),
                         );
                         ui.end_row();
                     } else {
@@ -1064,7 +1123,7 @@ impl PakatApp {
                                 "Lossless stream copy can only cut cleanly on keyframes.",
                             )
                             .size(12.0)
-                            .color(MUTED),
+                            .color(muted(ui)),
                         );
                         ui.end_row();
                     }
@@ -1101,9 +1160,9 @@ impl PakatApp {
                                 }
                             });
                         ui.label(
-                            RichText::new("(downscales only; never upscales)")
+                            RichText::new("(downscales only)")
                                 .size(11.5)
-                                .color(MUTED),
+                                .color(muted(ui)),
                         );
                     });
                     ui.end_row();
@@ -1115,7 +1174,7 @@ impl PakatApp {
                                 Some(dir) => dir.display().to_string(),
                                 None => "Same as input (_compressed suffix)".to_string(),
                             };
-                            ui.label(RichText::new(label).size(12.0).color(MUTED));
+                            ui.label(RichText::new(label).size(12.0).color(muted(ui)));
                             if ui.button("Browse...").clicked()
                                 && let Some(folder) = rfd::FileDialog::new().pick_folder()
                             {
@@ -1128,11 +1187,27 @@ impl PakatApp {
                     });
                     ui.end_row();
                 });
+            if let Err(err) = self.validate_targets() {
+                ui.colored_label(DANGER, err.to_string());
+            }
         });
     }
 
-    fn has_valid_target_size(&self) -> bool {
-        self.settings.encoder.is_rewrap() || parse_target_mb(&self.target_mb_text).is_some()
+    fn validate_targets(&self) -> anyhow::Result<()> {
+        if self.settings.encoder.is_rewrap() {
+            return Ok(());
+        }
+        if self.settings.method == Method::Size {
+            parse_target_mb(&self.settings.size_mb)?;
+        }
+        for item in &self.queue {
+            if let (Some(meta), Ok(trim)) = (&item.metadata, item.trim()) {
+                self.settings
+                    .bitrate(meta, trim)
+                    .map_err(|e| anyhow::anyhow!("{} - {e}", item.file_name))?;
+            }
+        }
+        Ok(())
     }
 
     fn render_controls_and_progress(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1147,10 +1222,11 @@ impl PakatApp {
             _ => item.metadata.is_none() || item.trim().is_ok(),
         });
         let can_start = !encoding
+            && !self.updates.installing
             && self.tools.all_present()
             && ready
             && ready_count > 0
-            && self.has_valid_target_size();
+            && self.validate_targets().is_ok();
 
         ui.horizontal(|ui| {
             let start_label = if ready_count > 1 {
@@ -1215,7 +1291,7 @@ impl PakatApp {
                             self.progress.current_file
                         ))
                         .size(12.0)
-                        .color(Color32::from_rgb(220, 226, 236)),
+                        .color(ui.visuals().text_color()),
                     );
                 }
                 if self.progress.total_passes > 0 {
@@ -1225,7 +1301,7 @@ impl PakatApp {
                             self.progress.pass_index, self.progress.total_passes
                         ))
                         .size(12.0)
-                        .color(MUTED),
+                        .color(muted(ui)),
                     );
                 }
                 let fps_str = self
@@ -1242,7 +1318,7 @@ impl PakatApp {
                 ui.label(
                     RichText::new(format!("|  {fps_str}  |  {speed_str}  |  ETA {eta_str}"))
                         .size(12.0)
-                        .color(MUTED),
+                        .color(muted(ui)),
                 );
             });
         }
@@ -1285,11 +1361,14 @@ impl PakatApp {
                     ui.label(
                         RichText::new("Generated command(s):")
                             .size(11.5)
-                            .color(MUTED),
+                            .color(muted(ui)),
                     );
                     Frame::new()
-                        .fill(Color32::from_rgb(16, 18, 22))
-                        .stroke(Stroke::new(1.0, CARD_BORDER))
+                        .fill(ui.visuals().extreme_bg_color)
+                        .stroke(Stroke::new(
+                            1.0,
+                            ui.visuals().widgets.noninteractive.bg_stroke.color,
+                        ))
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::same(8))
                         .show(ui, |ui| {
@@ -1299,17 +1378,20 @@ impl PakatApp {
                                     RichText::new(cmd)
                                         .monospace()
                                         .size(11.0)
-                                        .color(Color32::from_rgb(140, 210, 255)),
+                                        .color(ui.visuals().hyperlink_color),
                                 );
                             }
                         });
                 }
 
                 ui.add_space(6.0);
-                ui.label(RichText::new("Output log:").size(11.5).color(MUTED));
+                ui.label(RichText::new("Output log:").size(11.5).color(muted(ui)));
                 Frame::new()
-                    .fill(Color32::from_rgb(16, 18, 22))
-                    .stroke(Stroke::new(1.0, CARD_BORDER))
+                    .fill(ui.visuals().extreme_bg_color)
+                    .stroke(Stroke::new(
+                        1.0,
+                        ui.visuals().widgets.noninteractive.bg_stroke.color,
+                    ))
                     .corner_radius(CornerRadius::same(4))
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
@@ -1323,7 +1405,7 @@ impl PakatApp {
                                         RichText::new("No output yet.")
                                             .monospace()
                                             .size(11.0)
-                                            .color(MUTED),
+                                            .color(muted(ui)),
                                     );
                                 } else {
                                     for line in &self.stderr_log {
@@ -1331,7 +1413,7 @@ impl PakatApp {
                                             RichText::new(line)
                                                 .monospace()
                                                 .size(11.0)
-                                                .color(Color32::from_rgb(205, 212, 222)),
+                                                .color(ui.visuals().text_color()),
                                         );
                                     }
                                 }
@@ -1340,118 +1422,175 @@ impl PakatApp {
             });
     }
 
-    fn render_about_window(&mut self, ctx: &egui::Context) {
-        if !self.show_about {
+    fn render_options(&mut self, ctx: &egui::Context) {
+        if !self.options_open && !self.updates.installing {
             return;
         }
-
-        let mut open = self.show_about;
-        egui::Window::new("About Pakat")
+        let mut open = true;
+        egui::Window::new("Options")
             .open(&mut open)
             .resizable(true)
             .collapsible(false)
-            .default_width(640.0)
-            .default_height(480.0)
+            .default_width(560.0)
+            .default_height(460.0)
+            .vscroll(true)
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "Pakat v{}",
-                        env!("CARGO_PKG_VERSION")
-                    ))
-                    .size(16.0)
-                    .strong()
-                    .color(Color32::WHITE),
-                );
-                ui.label(
-                    RichText::new("Lightweight desktop target-file-size video compressor.")
-                        .size(12.5)
-                        .color(MUTED),
-                );
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(8.0);
-
-                let bundled = ffmpeg_bundle::bundled_info();
-                let mode_label = if bundled.is_some() {
-                    "Bundled static GPL build (embedded inside executable)"
-                } else {
-                    "System PATH FFmpeg"
-                };
-                let version_text = bundled
-                    .map(|b| b.version)
-                    .or(self.tools.ffmpeg_version.as_deref())
-                    .unwrap_or("Not detected");
-                let configure_text = bundled
-                    .map(|b| b.configure_flags)
-                    .or(self.tools.ffmpeg_configure.as_deref())
-                    .unwrap_or("Unavailable");
-                let source_url = bundled
-                    .map(|b| b.source_url)
-                    .unwrap_or(ffmpeg_bundle::DEFAULT_SOURCE_URL);
-
-                egui::Grid::new("about_ffmpeg_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("FFmpeg mode:").strong());
-                        ui.label(mode_label);
-                        ui.end_row();
-
-                        ui.label(RichText::new("FFmpeg version:").strong());
-                        ui.label(version_text);
-                        ui.end_row();
-
-                        if let Some(info) = bundled {
-                            ui.label(RichText::new("Bundle hash:").strong());
-                            ui.label(RichText::new(info.bundle_hash).monospace());
-                            ui.end_row();
-
-                            ui.label(RichText::new("Binary release:").strong());
-                            ui.hyperlink(info.build_url);
-                            ui.end_row();
+                ui.add_enabled_ui(!self.updates.installing, |ui| {
+                    ui.horizontal(|ui| {
+                        for (tab, label) in [
+                            (OptionsTab::General, "General"),
+                            (OptionsTab::About, "About"),
+                            (OptionsTab::Updates, "Updates"),
+                        ] {
+                            if ui.selectable_value(&mut self.tab, tab, label).changed() {
+                                self.updates.confirming = false;
+                            }
                         }
-
-                        ui.label(RichText::new("Corresponding source:").strong());
-                        ui.horizontal_wrapped(|ui| {
-                            ui.hyperlink(source_url);
-                            if ui.small_button("Copy URL").clicked() {
-                                ctx.copy_text(source_url.to_string());
+                    });
+                });
+                ui.separator();
+                match self.tab {
+                    OptionsTab::General => {
+                        ui.horizontal(|ui| {
+                            ui.label("Theme");
+                            use egui::ThemePreference::*;
+                            for (theme, label) in
+                                [(System, "System"), (Light, "Light"), (Dark, "Dark")]
+                            {
+                                if ui.selectable_value(&mut self.theme, theme, label).changed() {
+                                    ctx.set_theme(theme);
+                                    self.theme_error = save_theme(theme)
+                                        .err()
+                                        .map(|e| format!("Cannot save theme. {e}"));
+                                }
                             }
                         });
-                        ui.end_row();
-                    });
+                        if let Some(err) = &self.theme_error {
+                            ui.colored_label(DANGER, err);
+                        }
+                    }
+                    OptionsTab::About => self.render_about(ui, ctx),
+                    OptionsTab::Updates => {
+                        self.updates.ui(ui, self.is_encoding());
+                        if self.updates.installing {
+                            self.player.pause();
+                        }
+                    }
+                }
+            });
+        self.options_open = open || self.updates.installing;
+        if !open {
+            self.updates.confirming = false;
+        }
+    }
 
-                ui.add_space(10.0);
-                ui.label(RichText::new("Configure flags:").strong());
-                Frame::new()
-                    .fill(Color32::from_rgb(16, 18, 22))
-                    .stroke(Stroke::new(1.0, CARD_BORDER))
-                    .corner_radius(CornerRadius::same(4))
-                    .inner_margin(Margin::same(8))
+    fn render_about(&self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.label(
+            RichText::new(format!("Pakat v{}", env!("CARGO_PKG_VERSION")))
+                .size(16.0)
+                .strong(),
+        );
+        ui.label(
+            RichText::new("Lightweight desktop target-file-size video compressor.")
+                .size(12.5)
+                .color(muted(ui)),
+        );
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        let bundled = ffmpeg_bundle::bundled_info();
+        let mode_label = if bundled.is_some() {
+            "Bundled static GPL build (embedded inside executable)"
+        } else {
+            "System PATH FFmpeg"
+        };
+        let version_text = bundled
+            .map(|b| b.version)
+            .or(self.tools.ffmpeg_version.as_deref())
+            .unwrap_or("Not detected");
+        let configure_text = bundled
+            .map(|b| b.configure_flags)
+            .or(self.tools.ffmpeg_configure.as_deref())
+            .unwrap_or("Unavailable");
+        let source_url = bundled
+            .map(|b| b.source_url)
+            .unwrap_or(ffmpeg_bundle::DEFAULT_SOURCE_URL);
+
+        egui::Grid::new("about_ffmpeg_grid")
+            .num_columns(2)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                ui.label(RichText::new("FFmpeg mode:").strong());
+                ui.label(mode_label);
+                ui.end_row();
+
+                ui.label(RichText::new("FFmpeg version:").strong());
+                ui.label(version_text);
+                ui.end_row();
+                ui.label(RichText::new("ffprobe version").strong());
+                ui.label(
+                    self.tools
+                        .ffprobe_version
+                        .as_deref()
+                        .unwrap_or("Not detected"),
+                );
+                ui.end_row();
+
+                if let Some(info) = bundled {
+                    ui.label(RichText::new("Bundle hash:").strong());
+                    ui.label(RichText::new(info.bundle_hash).monospace());
+                    ui.end_row();
+
+                    ui.label(RichText::new("Binary release:").strong());
+                    ui.hyperlink(info.build_url);
+                    ui.end_row();
+                }
+
+                ui.label(RichText::new("Corresponding source:").strong());
+                ui.horizontal_wrapped(|ui| {
+                    ui.hyperlink(source_url);
+                    if ui.small_button("Copy URL").clicked() {
+                        ctx.copy_text(source_url.to_string());
+                    }
+                });
+                ui.end_row();
+            });
+
+        ui.add_space(10.0);
+        ui.label(RichText::new("Configure flags:").strong());
+        Frame::new()
+            .fill(ui.visuals().extreme_bg_color)
+            .stroke(Stroke::new(
+                1.0,
+                ui.visuals().widgets.noninteractive.bg_stroke.color,
+            ))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::vertical()
+                    .id_salt("about_configure_scroll")
+                    .max_height(88.0)
                     .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        egui::ScrollArea::vertical()
-                            .id_salt("about_configure_scroll")
-                            .max_height(88.0)
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(configure_text)
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(Color32::from_rgb(205, 212, 222)),
-                                    )
-                                    .wrap()
-                                    .selectable(true),
-                                );
-                            });
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(configure_text)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(ui.visuals().text_color()),
+                            )
+                            .wrap()
+                            .selectable(true),
+                        );
                     });
+            });
 
-                ui.add_space(10.0);
-                ui.label(RichText::new("FFmpeg License (GPL):").strong());
-                Frame::new()
-                    .fill(Color32::from_rgb(16, 18, 22))
-                    .stroke(Stroke::new(1.0, CARD_BORDER))
+        ui.add_space(10.0);
+        ui.label(RichText::new("FFmpeg License (GPL):").strong());
+        Frame::new()
+                    .fill(ui.visuals().extreme_bg_color)
+                    .stroke(Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color))
                     .corner_radius(CornerRadius::same(4))
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
@@ -1473,13 +1612,10 @@ impl PakatApp {
                                     RichText::new(license_text)
                                         .monospace()
                                         .size(10.5)
-                                        .color(Color32::from_rgb(205, 212, 222)),
+                                        .color(ui.visuals().text_color()),
                                 );
                             });
                     });
-            });
-
-        self.show_about = open;
     }
 
     fn handle_drag_and_drop(&mut self, ctx: &egui::Context) {
@@ -1531,11 +1667,23 @@ impl PakatApp {
 }
 
 impl eframe::App for PakatApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Process restart requests and close guards even while the window is minimized.
+        self.updates.poll(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_tools_check(&ctx);
         self.poll_probe_results();
         self.poll_previews(&ctx);
+        let end = self
+            .queue
+            .iter()
+            .find(|i| Some(i.id) == self.selected)
+            .and_then(|i| i.trim().ok())
+            .map_or(0, |t| t.end_ms);
+        self.player.poll(&ctx, end);
         self.poll_encode_events();
 
         if self.is_encoding() {
@@ -1545,13 +1693,16 @@ impl eframe::App for PakatApp {
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(Color32::from_rgb(19, 21, 26))
+                    .fill(ui.visuals().panel_fill)
                     .inner_margin(Margin::same(16)),
             )
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        if self.updates.installing {
+                            ui.disable();
+                        }
                         self.render_header(ui, &ctx);
                         ui.add_space(12.0);
                         self.render_drop_zone_and_queue(ui, &ctx);
@@ -1565,13 +1716,17 @@ impl eframe::App for PakatApp {
             });
 
         self.handle_drag_and_drop(&ctx);
-        self.render_about_window(&ctx);
+        self.render_options(&ctx);
+        if self.first_frame {
+            self.first_frame = false;
+            crate::updates::acknowledge_restart();
+        }
     }
 }
 
 fn render_details(ui: &mut egui::Ui, item: &QueueItem, settings: &EncodeSettings) {
     if let Some(summary) = &item.meta_summary {
-        ui.label(RichText::new(summary).size(11.8).color(MUTED));
+        ui.label(RichText::new(summary).size(11.8).color(muted(ui)));
     }
     if let FileStatus::Failed(err) = &item.status {
         ui.add(egui::Label::new(RichText::new(err).small().color(DANGER)).truncate())
@@ -1589,11 +1744,12 @@ fn render_details(ui: &mut egui::Ui, item: &QueueItem, settings: &EncodeSettings
                         ui.colored_label(SUCCESS, size_label);
                     }
                     if !settings.encoder.is_rewrap() {
-                        let audio = settings
-                            .audio_mode
-                            .effective_kbps(meta.has_audio, meta.audio_bitrate_kbps);
-                        match calculate_bitrate(settings.target_mb, trim.seconds(), audio) {
+                        match settings.bitrate(meta, trim) {
                             Ok(plan) => {
+                                let audio = plan.audio_kbps;
+                                if settings.method == Method::Percentage {
+                                    ui.small(format!("~{:.3} MB", plan.target_mb));
+                                }
                                 let (color, note) = if plan.is_very_low {
                                     (WARNING, " (very low)")
                                 } else {
@@ -1618,71 +1774,235 @@ fn render_details(ui: &mut egui::Ui, item: &QueueItem, settings: &EncodeSettings
     }
 }
 
+fn timeline(ui: &mut egui::Ui, trim: &mut Trim, duration: u64, position: u64) -> Option<bool> {
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), egui::Sense::hover());
+    let track = rect.shrink2(Vec2::new(12.0, 12.0));
+    let x = |ms: u64| track.left() + track.width() * (ms as f64 / duration as f64) as f32;
+    let mut changed = None;
+    // Hit areas extend outwards, so both handles remain accessible on very short trims.
+    for end in [false, true] {
+        let boundary = x(if end { trim.end_ms } else { trim.start_ms });
+        let offset = if end { 6.0 } else { -6.0 };
+        let center = egui::pos2(boundary + offset, rect.center().y);
+        let handle = egui::Rect::from_center_size(center, Vec2::new(12.0, 26.0));
+        let resp = ui
+            .interact(
+                handle,
+                ui.scope_id().with(("trim", end)),
+                egui::Sense::drag(),
+            )
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+        if resp.dragged()
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let ratio = ((pos.x - offset - track.left()) / track.width()).clamp(0.0, 1.0);
+            let ms = (ratio as f64 * duration as f64).round() as u64;
+            if end {
+                trim.end_ms = ms.clamp(trim.start_ms + 1, duration);
+            } else {
+                trim.start_ms = ms.min(trim.end_ms - 1);
+            }
+            changed = Some(end);
+        }
+        let color = if resp.hovered() || resp.dragged() {
+            ui.visuals().strong_text_color()
+        } else {
+            ACCENT
+        };
+        ui.painter().rect_filled(handle, 3.0, color);
+    }
+    ui.painter()
+        .rect_filled(track, 3.0, ui.visuals().widgets.inactive.bg_fill);
+    let mut selected = track;
+    selected.min.x = x(trim.start_ms);
+    selected.max.x = x(trim.end_ms);
+    ui.painter().rect_filled(selected, 0.0, ACCENT);
+    ui.painter().vline(
+        x(position.clamp(trim.start_ms, trim.end_ms)),
+        rect.y_range().shrink(4.0),
+        Stroke::new(2.0, ui.visuals().text_color()),
+    );
+    changed
+}
+
 fn render_trim(
     ui: &mut egui::Ui,
     item: &mut QueueItem,
     encoding: bool,
     progress: &mut LiveProgress,
+    player: &mut Player,
+    tool: Option<&PathBuf>,
 ) {
-    let ctx = ui.ctx().clone();
     ui.push_id(item.id, |ui| {
         ui.separator();
         ui.add(
-            egui::Label::new(RichText::new(format!("Trim  |  {}", item.file_name)).strong())
-                .truncate(),
+            egui::Label::new(
+                RichText::new(format!("Source preview  |  {}", item.file_name)).strong(),
+            )
+            .truncate(),
         );
-        ui.add_enabled_ui(!encoding, |ui| {
-            let mut changed = false;
-            ui.horizontal_wrapped(|ui| {
-                for (index, (label, value)) in [("Start", &mut item.start), ("End", &mut item.end)]
-                    .into_iter()
-                    .enumerate()
-                {
-                    item.previews[index].show(ui);
-                    ui.vertical(|ui| {
-                        ui.set_width(120.0);
-                        ui.small(label);
-                        changed |= ui
-                            .add(
-                                egui::TextEdit::singleline(value)
-                                    .desired_width(114.0)
-                                    .font(egui::TextStyle::Monospace),
-                            )
-                            .changed();
-                        ui.small("HH:MM:SS.mmm");
+        let mut changed = None;
+        let meta = item.metadata.as_ref().unwrap();
+        let duration = Trim::full(meta.duration_secs).end_ms;
+        let trim = item.trim().ok();
+        let position = trim.map_or(0, |t| player.position.clamp(t.start_ms, t.end_ms));
+        ui.horizontal(|ui| {
+            let size = Vec2::new(288.0, 162.0);
+            if let Some(texture) = &player.texture {
+                ui.image((texture.id(), size));
+            } else {
+                item.previews[player.at_end as usize].show(ui, size);
+            }
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    if player.playing() {
+                        if ui.button("Pause").clicked() {
+                            player.pause();
+                        }
+                    } else if ui
+                        .add_enabled(
+                            !encoding && trim.is_some() && tool.is_some(),
+                            egui::Button::new("Play"),
+                        )
+                        .clicked()
+                        && let (Some(tool), Some(trim)) = (tool, trim)
+                    {
+                        player.play(
+                            ui.ctx().clone(),
+                            tool.clone(),
+                            item.path.clone(),
+                            trim,
+                            meta.has_audio,
+                        );
+                    }
+                    ui.monospace(timestamp(position));
+                });
+                ui.add_enabled_ui(!encoding, |ui| {
+                    egui::Grid::new("times").show(ui, |ui| {
+                        for (end, label, value) in [
+                            (false, "Start", &mut item.start),
+                            (true, "End", &mut item.end),
+                        ] {
+                            ui.label(label);
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(value)
+                                        .desired_width(128.0)
+                                        .font(egui::TextStyle::Monospace),
+                                )
+                                .changed()
+                            {
+                                changed = Some(end);
+                            }
+                            ui.end_row();
+                        }
                     });
-                }
-                if ui.button("Reset trim").clicked() {
-                    item.reset_trim();
-                    changed = true;
+                    ui.horizontal(|ui| {
+                        if ui.button("Reset trim").clicked() {
+                            item.start = timestamp(0);
+                            item.end = timestamp(duration);
+                            changed = Some(false);
+                        }
+                        ui.weak("HH:MM:SS.mmm");
+                    });
+                });
+                if let Some(err) = &player.error {
+                    ui.colored_label(DANGER, err);
                 }
             });
-            if changed {
-                let after = item.trim().ok();
-                if item.previews[0].requested != after.map(|t| t.start_ms) {
-                    item.previews[0] = Preview::default();
-                }
-                if item.previews[1].requested != after.map(|t| t.end_ms) {
-                    item.previews[1] = Preview::default();
-                }
-                item.status = FileStatus::Queued;
-                item.fraction = 0.0;
-                *progress = LiveProgress::default();
-                ctx.request_repaint();
-            }
-            if let Err(err) = item.trim() {
-                ui.colored_label(DANGER, err.to_string());
-            }
         });
+        if let Ok(mut range) = item.trim() {
+            ui.add_enabled_ui(!encoding, |ui| {
+                if let Some(end) = timeline(ui, &mut range, duration, position) {
+                    item.start = timestamp(range.start_ms);
+                    item.end = timestamp(range.end_ms);
+                    changed = Some(end);
+                }
+            });
+        } else if let Err(err) = item.trim() {
+            ui.colored_label(DANGER, err.to_string());
+        }
+        if let Some(end) = changed {
+            let after = item.trim().ok();
+            player.seek(
+                after.map_or(0, |t| if end { t.end_ms } else { t.start_ms }),
+                end,
+            );
+            for (i, preview) in item.previews.iter_mut().enumerate() {
+                if preview.requested != after.map(|t| [t.start_ms, t.end_ms][i]) {
+                    preview.requested = None;
+                }
+            }
+            item.status = FileStatus::Queued;
+            item.fraction = 0.0;
+            *progress = LiveProgress::default();
+            ui.ctx().request_repaint();
+        }
     });
 }
 
-fn card_frame() -> Frame {
+fn card_frame(ui: &egui::Ui) -> Frame {
     Frame::new()
-        .fill(CARD_BG)
-        .stroke(Stroke::new(1.0, CARD_BORDER))
+        .fill(ui.visuals().faint_bg_color)
+        .stroke(Stroke::new(
+            1.0,
+            ui.visuals().widgets.noninteractive.bg_stroke.color,
+        ))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::same(12))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum OptionsTab {
+    General,
+    About,
+    Updates,
+}
+
+fn theme_file() -> anyhow::Result<PathBuf> {
+    let base = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
+    };
+    Ok(base
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| anyhow::anyhow!("Missing configuration directory"))?
+        .join("Pakat")
+        .join("theme"))
+}
+
+fn load_theme() -> egui::ThemePreference {
+    theme_file()
+        .map(|path| read_theme(&path))
+        .unwrap_or_default()
+}
+
+fn read_theme(path: &std::path::Path) -> egui::ThemePreference {
+    match std::fs::read_to_string(path).ok().as_deref() {
+        Some("light") => egui::ThemePreference::Light,
+        Some("dark") => egui::ThemePreference::Dark,
+        _ => egui::ThemePreference::System,
+    }
+}
+
+fn save_theme(theme: egui::ThemePreference) -> anyhow::Result<()> {
+    write_theme(&theme_file()?, theme)
+}
+
+fn write_theme(path: &std::path::Path, theme: egui::ThemePreference) -> anyhow::Result<()> {
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Invalid theme path"))?;
+    std::fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(theme.name().as_bytes())?;
+    file.persist(path)?;
+    Ok(())
 }
 
 fn configure_visuals(ctx: &egui::Context) {
@@ -1691,12 +2011,66 @@ fn configure_visuals(ctx: &egui::Context) {
     visuals.panel_fill = Color32::from_rgb(19, 21, 26);
     visuals.selection.bg_fill = ACCENT;
     visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-    ctx.set_visuals(visuals);
+    visuals.faint_bg_color = Color32::from_rgb(28, 31, 38);
+    ctx.set_visuals_of(egui::Theme::Dark, visuals);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_round_trips_and_defaults_to_system() {
+        use egui::ThemePreference::*;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("preferences/theme");
+        assert_eq!(read_theme(&file), System);
+        for theme in [Light, Dark, System] {
+            write_theme(&file, theme).unwrap();
+            assert_eq!(read_theme(&file), theme);
+        }
+    }
+
+    #[test]
+    fn timeline_drags_both_handles_and_prevents_crossing() {
+        use egui::{Event, PointerButton, pos2};
+        let ctx = egui::Context::default();
+        let mut trim = Trim::full(10.0);
+        let mut frame = |events| {
+            let mut changed = None;
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_width(424.0);
+                changed = timeline(ui, &mut trim, 10_000, 0);
+            });
+            output.textures_delta.clear();
+            (changed, trim)
+        };
+        let button = |x, pressed| Event::PointerButton {
+            pos: pos2(x, 15.0),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(vec![]);
+        for (from, to, end, expected) in [
+            (6.0, 106.0, false, (2500, 10000)),
+            (418.0, 318.0, true, (2500, 7500)),
+            (106.0, 420.0, false, (7499, 7500)),
+        ] {
+            frame(vec![
+                Event::PointerMoved(pos2(from, 15.0)),
+                button(from, true),
+            ]);
+            let (which, range) = frame(vec![Event::PointerMoved(pos2(to, 15.0))]);
+            assert_eq!(which, Some(end));
+            assert_eq!((range.start_ms, range.end_ms), expected);
+            frame(vec![button(to, false)]);
+        }
+    }
 
     #[test]
     fn reorder_keeps_selection_and_trim_with_the_file() {

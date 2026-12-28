@@ -11,8 +11,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 
 use crate::calc::{
-    DEFAULT_COPY_AUDIO_KBPS, Trim, calculate_bitrate, compute_overall_progress, estimate_eta_secs,
-    timestamp,
+    BitratePlan, DEFAULT_COPY_AUDIO_KBPS, Method, Trim, calculate_bitrate,
+    compute_overall_progress, estimate_eta_secs, parse_target_mb, percentage_mb, timestamp,
 };
 
 #[cfg(windows)]
@@ -23,7 +23,7 @@ const MAX_LINE_BYTES: usize = 1024;
 const POLL_TIMEOUT: Duration = Duration::from_millis(60);
 
 /// Configures a `Command` so it does not spawn a console window on Windows.
-fn prepare_command(program: &Path) -> Command {
+pub(crate) fn prepare_command(program: &Path) -> Command {
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
@@ -48,20 +48,20 @@ fn truncate_line(mut line: String, max_bytes: usize) -> String {
 }
 
 /// Ensures a spawned child process is always killed and reaped on early return or panic.
-struct ChildGuard {
+pub(crate) struct ChildGuard {
     child: Option<Child>,
     reaped: bool,
 }
 
 impl ChildGuard {
-    fn new(child: Child) -> Self {
+    pub(crate) fn new(child: Child) -> Self {
         Self {
             child: Some(child),
             reaped: false,
         }
     }
 
-    fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+    pub(crate) fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
         self.child.as_mut()?.stdout.take()
     }
 
@@ -254,18 +254,40 @@ impl Resolution {
 #[derive(Debug, Clone)]
 pub struct EncodeSettings {
     pub encoder: Encoder,
-    pub target_mb: f64,
+    pub method: Method,
+    pub size_mb: String,
+    pub percent: u8,
     pub two_pass: bool,
     pub audio_mode: AudioMode,
     pub resolution: Resolution,
     pub output_dir: Option<PathBuf>,
 }
 
+impl EncodeSettings {
+    pub fn target_mb(&self, meta: &VideoMetadata, trim: Trim) -> Result<f64> {
+        match self.method {
+            Method::Size => parse_target_mb(&self.size_mb),
+            Method::Percentage => {
+                percentage_mb(meta.file_size_bytes, self.percent, meta.duration_secs, trim)
+            }
+        }
+    }
+
+    pub fn bitrate(&self, meta: &VideoMetadata, trim: Trim) -> Result<BitratePlan> {
+        let audio = self
+            .audio_mode
+            .effective_kbps(meta.has_audio, meta.audio_bitrate_kbps);
+        calculate_bitrate(self.target_mb(meta, trim)?, trim.seconds(), audio)
+    }
+}
+
 impl Default for EncodeSettings {
     fn default() -> Self {
         Self {
             encoder: Encoder::H264X264,
-            target_mb: 25.0,
+            method: Method::Size,
+            size_mb: "25".into(),
+            percent: 50,
             two_pass: true,
             audio_mode: AudioMode::Kbps128,
             resolution: Resolution::Original,
@@ -592,7 +614,12 @@ pub fn probe_video(path: &Path, ffprobe_path: &Path) -> Result<VideoMetadata> {
     parse_ffprobe_json(&json, fallback_size)
 }
 
-pub const PREVIEW_SIZE: [usize; 2] = [160, 90];
+pub const PREVIEW_SIZE: [usize; 2] = [320, 180];
+
+pub fn preview_filter() -> String {
+    let [w, h] = PREVIEW_SIZE;
+    format!("scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2")
+}
 
 /// Reverse the final second of scaled frames for the exclusive end point.
 pub fn preview(tool: &Path, input: &Path, ms: u64, end: bool) -> Option<Vec<u8>> {
@@ -600,9 +627,7 @@ pub fn preview(tool: &Path, input: &Path, ms: u64, end: bool) -> Option<Vec<u8>>
     let mut cmd = prepare_command(tool);
     let seek = if end { ms.saturating_sub(1000) } else { ms };
     cmd.args(["-nostdin", "-v", "error", "-ss", &timestamp(seek)]);
-    let mut filter = format!(
-        "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
-    );
+    let mut filter = preview_filter();
     if end {
         cmd.args(["-t", &timestamp(ms - seek)]);
         filter.push_str(",reverse");
@@ -827,10 +852,7 @@ pub fn build_encode_plan(
         });
     }
 
-    let audio_kbps = settings
-        .audio_mode
-        .effective_kbps(meta.has_audio, meta.audio_bitrate_kbps);
-    let bitrate_plan = calculate_bitrate(settings.target_mb, trim.seconds(), audio_kbps)?;
+    let bitrate_plan = settings.bitrate(meta, trim)?;
     let video_kbps = bitrate_plan.video_kbps_rounded;
     let video_rate = format!("{video_kbps}k");
     let scale_filter = settings.resolution.scale_filter(meta.height);
@@ -1568,6 +1590,24 @@ mod tests {
     }
 
     #[test]
+    fn percentage_is_resolved_per_job_before_encoding() {
+        let settings = EncodeSettings {
+            method: Method::Percentage,
+            percent: 40,
+            size_mb: "bad".into(),
+            ..Default::default()
+        };
+        let mut meta = sample_meta();
+        let trim = Trim::full(30.0);
+        for mb in [50, 100] {
+            meta.file_size_bytes = mb * 1024 * 1024;
+            let expected = calculate_bitrate(mb as f64 / 5.0, 30.0, 128.0).unwrap();
+            let plan = build_encode_plan(Path::new("clip.mp4"), &meta, &settings, trim).unwrap();
+            assert_eq!(plan.video_kbps, Some(expected.video_kbps_rounded));
+        }
+    }
+
+    #[test]
     fn trimmed_rate_and_range_match_across_passes() {
         let trim = Trim {
             start_ms: 1234,
@@ -1576,7 +1616,7 @@ mod tests {
         for encoder in Encoder::ALL {
             let settings = EncodeSettings {
                 encoder,
-                target_mb: 1.0,
+                size_mb: "1".into(),
                 ..Default::default()
             };
             let plan =
@@ -1715,7 +1755,7 @@ mod tests {
             preview(&tool, &input, 3000, true).unwrap()
         );
         let settings = EncodeSettings {
-            target_mb: 0.1,
+            size_mb: "1".into(),
             ..Default::default()
         };
         let handle = spawn_encode_batch(batch, settings, tool, Arc::new(|| {}));
@@ -1774,7 +1814,9 @@ mod tests {
     fn builds_nvenc_vbr_command_without_two_pass() {
         let settings = EncodeSettings {
             encoder: Encoder::H264Nvenc,
-            target_mb: 10.0,
+            method: Method::Size,
+            size_mb: "10".into(),
+            percent: 50,
             two_pass: true,
             audio_mode: AudioMode::Kbps128,
             resolution: Resolution::P720,
@@ -1800,7 +1842,9 @@ mod tests {
     fn builds_x264_two_pass_command() {
         let settings = EncodeSettings {
             encoder: Encoder::H264X264,
-            target_mb: 10.0,
+            method: Method::Size,
+            size_mb: "10".into(),
+            percent: 50,
             two_pass: true,
             audio_mode: AudioMode::Kbps128,
             resolution: Resolution::Original,
@@ -1824,7 +1868,9 @@ mod tests {
     fn builds_x265_two_pass_command() {
         let settings = EncodeSettings {
             encoder: Encoder::H265X265,
-            target_mb: 10.0,
+            method: Method::Size,
+            size_mb: "10".into(),
+            percent: 50,
             two_pass: true,
             audio_mode: AudioMode::Mute,
             resolution: Resolution::Original,

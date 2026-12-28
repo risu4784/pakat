@@ -4,7 +4,7 @@ A lightweight desktop video compressor built in Rust (`eframe`/`egui`) for hitti
 
 ## Features
 
-- Set a target size per output. Pakat uses each trimmed duration, subtracts audio bitrate and reserves 5% of the remaining bitrate for overhead. It warns below 100 kbps and flags targets too small for the audio. Actual output size can vary.
+- Choose a percentage of each source or a fixed size per output. Pakat subtracts audio bitrate and reserves 5% of the remaining bitrate for overhead. It warns below 100 kbps and rejects targets that leave less than 1 kbps for video. Actual output size can vary.
 - Arrange videos in one queue with thumbnails, metadata, individual trims, status and progress. Preview frames stay in memory. A missing preview does not prevent encoding.
 - Watch pass progress, FPS, speed and ETA. Cancelling or closing the window stops the queue and removes partial output and temporary pass logs.
 
@@ -22,29 +22,44 @@ On first launch, the bundled Windows release unpacks `ffmpeg.exe` and `ffprobe.e
 
 Each extracted binary is SHA-256 verified before use. Future launches reuse the cached copy after verifying its hash and automatically re-extract if a file is missing or corrupted.
 
+A green dot means the encoder is ready. Hover over it to see **Bundled encoder ready** or **System encoder ready**. Preparation and errors have visible labels.
+
 - **Windows SmartScreen:** Because `pakat.exe` is unsigned, Windows SmartScreen may show a warning on first run. If you trust the download, choose **More info** -> **Run anyway**.
-- **Removing the cache:** Delete the `%LOCALAPPDATA%\Pakat\ffmpeg\` folder (or `%LOCALAPPDATA%\Pakat\`) when Pakat is closed. It will be recreated if you run the bundled executable again.
+- **Removing the cache:** Delete the `%LOCALAPPDATA%\Pakat\ffmpeg\` folder when Pakat is closed. It will be recreated if you run the bundled executable again.
 
 ## Usage
 
 1. Drag videos into the window or choose **+ Add Videos...**. Each row shows duration, dimensions, codec, size and audio details once probing finishes. Unreadable and audio-only files show **Failed** and are skipped.
 2. Select a row to edit its trim. Use **Up**, **Down**, **Remove** or **Clear** to organize the queue before encoding.
-3. Enter **Start** and **End** in `HH:MM:SS.mmm`. For a ten-second clip starting at five seconds, enter `00:00:05.000` and `00:00:15.000`. Start must precede end and both must fit within the video. Check the two thumbnails or choose **Reset trim** to restore the full range.
+3. Use **Play** and **Pause** to preview the selected range with source audio. Drag either handle on the timeline to pause and inspect that cut, or enter **Start** and **End** in `HH:MM:SS.mmm`. The handles and times stay in sync. For a ten-second clip starting at five seconds, enter `00:00:05.000` and `00:00:15.000`. **Reset trim** restores the full range. Changing selection or closing Pakat stops playback.
 4. Choose the shared settings below. **Browse...** sets one output folder. By default, each output goes beside its source with a `_compressed` suffix. Existing names get a numbered suffix so sources and previous outputs are preserved.
 5. Click **Compress** once probing finishes and all trims are valid. Pakat processes every successfully probed row in order, including previously completed rows. An encoding failure leaves the rest running. **Cancel** stops the active job and cancels remaining jobs. Completed outputs stay on disk. Open **FFmpeg Command & Log** for details or to copy generated commands.
 
 ### Shared compression settings
 
-- **Target size** applies separately to each clip. Enter MB or choose 8, 25, 50 or 100 MB.
+- **Compression method** applies separately to each clip. The UI uses MB for binary MiB (1,048,576 bytes).
+  - **Percentage** takes 1–99% of the original size, scaled by the fraction of time kept. For example, 50% of a 100 MB video trimmed to half its duration targets 25 MB. The slider shows the selected clip’s estimate.
+  - **Size (MB)** starts at 25. Enter a positive whole number using digits only or choose 8, 25, 50 or 100 MB. An inline message explains invalid entries and targets that are too small or too large. Correct these before compressing.
 - **Encoder** offers H.264 or H.265 on CPU (x264 or x265, two passes by default) or NVIDIA NVENC (one-pass VBR, requires a compatible GPU and driver).
 - **Rewrap (Lossless copy)** copies streams without re-encoding. It ignores target size, audio and resolution settings. Clean cuts require keyframes, so the actual cut can differ from the preview.
 - **Audio** offers AAC at 96, 128 or 160 kbps, Copy or Mute. **Resolution** keeps the original or downscales to 1080p, 720p or 480p without upscaling.
+
+## Options
+
+Open **Options** in the top-right corner.
+
+- **General** saves **System**, **Light** or **Dark** between launches. System follows the operating system. Windows stores this choice in `%LOCALAPPDATA%\Pakat\theme`.
+- **About** contains the app version, FFmpeg build details and license information.
+- **Updates** checks GitHub only when you click **Check for updates**. Review the version and release notes or visit [Pakat releases](https://github.com/risu4784/pakat/releases). On Windows, choose **Update now** and confirm **Install and restart**. Restarting clears the queue. Installation is disabled during encoding.
+
+The executable’s folder must be writable. Pakat downloads over HTTPS, checks the published size and SHA-256, and keeps the old executable until the new window starts. If verification or startup fails, Pakat shows the error and keeps the previous version. If Windows blocks restoration, the message gives the backup location.
 
 ## Building from Source
 
 ### Prerequisites
 
 - Rust toolchain (stable, MSVC target on Windows)
+- A C/C++ build toolchain for native dependencies. Linux builds also need ALSA development headers for playback.
 
 ### Using system FFmpeg (development)
 
@@ -72,12 +87,20 @@ cargo build --release --features bundled-ffmpeg
 
 The resulting executable is written to `target/release/pakat.exe`.
 
-With both Windows tools in `ffmpeg-bin/`, run `cargo test real_trim_previews_and_two_pass_batch -- --ignored` to exercise previews, failure recovery and a two-pass trim on synthetic video.
+With the Windows tools in `ffmpeg-bin/`, a default audio device and rustc on PATH, run `cargo test -- --ignored` to exercise video and audio decoding, playback cancellation, previews, failure recovery and a two-pass trim on synthetic media. The Windows restart test uses disposable executables in a temporary directory.
+
+### Publishing an update
+
+Match the stable release tag (for example, `v1.2.3`) to the package version in `Cargo.toml`. Upload `pakat.exe` to that GitHub release. Pakat uses the release asset’s SHA-256 digest. If absent, publish a `pakat.exe.sha256` asset containing the 64 hex digits, optionally followed by the filename. Missing or invalid hashes block installation. To create the checksum file in PowerShell, run the following after the release build.
+
+```powershell
+(Get-FileHash target/release/pakat.exe -Algorithm SHA256).Hash | Set-Content -Encoding ascii target/release/pakat.exe.sha256
+```
 
 ## Third-Party Licenses
 
 The bundled Windows release includes static **FFmpeg** binaries (`ffmpeg.exe` and `ffprobe.exe`) compiled with GPL components (`--enable-gpl --enable-version3`, including `libx264` and `libx265`).
 
-- **In-app notice:** Open **About** in the top-right corner of the app to view the FFmpeg version, configure flags, corresponding source link, and full embedded GPL license text.
+- **In-app notice** — Open **Options → About** to view the FFmpeg version, configure flags, corresponding source link and full embedded GPL license text.
 - **Pinned FFmpeg release:** [GyanD/codexffmpeg 9.1 essentials build](https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip)
 - **Corresponding FFmpeg source:** [FFmpeg commit 74e4393595](https://github.com/FFmpeg/FFmpeg/commit/74e4393595)
