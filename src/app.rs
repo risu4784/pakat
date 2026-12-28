@@ -13,6 +13,7 @@ use crate::ffmpeg::{
     AudioMode, EncodeHandle, EncodeJob, EncodeSettings, Encoder, EncoderEvent, Resolution,
     ToolAvailability, VideoMetadata, probe_video, spawn_check_tools, spawn_encode_batch,
 };
+use crate::ffmpeg_bundle;
 
 const MAX_LOG_LINES: usize = 500;
 const MAX_COMMAND_LOGS: usize = 50;
@@ -28,6 +29,7 @@ const CARD_BORDER: Color32 = Color32::from_rgb(48, 53, 64);
 
 #[derive(Debug, Clone)]
 enum FileStatus {
+    WaitingForEncoder,
     Probing,
     Ready,
     Encoding,
@@ -83,6 +85,7 @@ pub struct RustEncoderApp {
     commands_log: VecDeque<String>,
     stderr_log: VecDeque<String>,
     target_mb_text: String,
+    show_about: bool,
 }
 
 impl Drop for RustEncoderApp {
@@ -116,6 +119,7 @@ impl RustEncoderApp {
             commands_log: VecDeque::new(),
             stderr_log: VecDeque::new(),
             target_mb_text,
+            show_about: false,
         }
     }
 
@@ -123,11 +127,17 @@ impl RustEncoderApp {
         self.encode_handle.is_some()
     }
 
-    fn start_probe(&self, queue_index: usize, path: PathBuf, ctx: &egui::Context) {
+    fn start_probe(
+        &self,
+        queue_index: usize,
+        path: PathBuf,
+        ffprobe_path: PathBuf,
+        ctx: &egui::Context,
+    ) {
         let tx = self.probe_tx.clone();
         let ctx_clone = ctx.clone();
         thread::spawn(move || {
-            let result = probe_video(&path).map_err(|e| e.to_string());
+            let result = probe_video(&path, &ffprobe_path).map_err(|e| e.to_string());
             let _ = tx.send(ProbeResult {
                 queue_index,
                 path,
@@ -160,11 +170,17 @@ impl RustEncoderApp {
                 meta_summary: None,
             });
 
-            if !self.tools.checked || self.tools.ffprobe_ok {
-                self.start_probe(queue_index, path, ctx);
+            if !self.tools.checked {
+                self.queue[queue_index].status = FileStatus::WaitingForEncoder;
+            } else if let Some(ffprobe_path) = self.tools.ffprobe_path.clone() {
+                self.start_probe(queue_index, path, ffprobe_path, ctx);
             } else {
-                self.queue[queue_index].status =
-                    FileStatus::Failed("ffprobe is not available in PATH.".to_string());
+                let msg = if let Some(ref err) = self.tools.error {
+                    format!("Bundled ffprobe unavailable: {err}")
+                } else {
+                    "ffprobe is not available in PATH.".to_string()
+                };
+                self.queue[queue_index].status = FileStatus::Failed(msg);
             }
         }
     }
@@ -174,6 +190,12 @@ impl RustEncoderApp {
             return;
         }
         self.tools.checked = false;
+        self.tools.error = None;
+        for item in &mut self.queue {
+            if matches!(&item.status, FileStatus::Failed(msg) if msg.contains("ffprobe")) {
+                item.status = FileStatus::WaitingForEncoder;
+            }
+        }
         let ctx_clone = ctx.clone();
         self.tools_rx = Some(spawn_check_tools(Arc::new(move || {
             ctx_clone.request_repaint();
@@ -189,28 +211,46 @@ impl RustEncoderApp {
                 self.tools = avail;
                 self.tools_rx = None;
 
-                if self.tools.ffprobe_ok && !self.is_encoding() {
-                    let to_reprobe: Vec<(usize, PathBuf)> = self
-                        .queue
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(idx, item)| match &item.status {
-                            FileStatus::Failed(msg) if msg.contains("ffprobe") => {
-                                Some((idx, item.path.clone()))
-                            }
-                            _ => None,
-                        })
-                        .collect();
+                if !self.is_encoding() {
+                    if let Some(ffprobe_path) = self.tools.ffprobe_path.clone() {
+                        let to_probe: Vec<(usize, PathBuf)> = self
+                            .queue
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, item)| match &item.status {
+                                FileStatus::WaitingForEncoder => Some((idx, item.path.clone())),
+                                FileStatus::Failed(msg) if msg.contains("ffprobe") => {
+                                    Some((idx, item.path.clone()))
+                                }
+                                _ => None,
+                            })
+                            .collect();
 
-                    for (idx, path) in to_reprobe {
-                        self.queue[idx].status = FileStatus::Probing;
-                        self.start_probe(idx, path, ctx);
+                        for (idx, path) in to_probe {
+                            self.queue[idx].status = FileStatus::Probing;
+                            self.start_probe(idx, path, ffprobe_path.clone(), ctx);
+                        }
+                    } else {
+                        let err_msg = if let Some(ref err) = self.tools.error {
+                            format!("Bundled ffprobe unavailable: {err}")
+                        } else {
+                            "ffprobe is not available in PATH.".to_string()
+                        };
+                        for item in &mut self.queue {
+                            if matches!(item.status, FileStatus::WaitingForEncoder) {
+                                item.status = FileStatus::Failed(err_msg.clone());
+                            }
+                        }
                     }
                 }
             }
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.tools.checked = true;
+                if cfg!(feature = "bundled-ffmpeg") && self.tools.error.is_none() {
+                    self.tools.error =
+                        Some("Encoder preparation worker stopped unexpectedly.".to_string());
+                }
                 self.tools_rx = None;
             }
         }
@@ -412,6 +452,9 @@ impl RustEncoderApp {
     }
 
     fn start_encoding(&mut self, ctx: &egui::Context) {
+        let Some(ffmpeg_path) = self.tools.ffmpeg_path.clone() else {
+            return;
+        };
         if self.is_encoding() || !self.tools.ffmpeg_ok {
             return;
         }
@@ -447,7 +490,12 @@ impl RustEncoderApp {
 
         let ctx_clone = ctx.clone();
         let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx_clone.request_repaint());
-        self.encode_handle = Some(spawn_encode_batch(jobs, self.settings.clone(), repaint));
+        self.encode_handle = Some(spawn_encode_batch(
+            jobs,
+            self.settings.clone(),
+            ffmpeg_path,
+            repaint,
+        ));
     }
 
     fn cancel_encoding(&self) {
@@ -471,18 +519,40 @@ impl RustEncoderApp {
             );
 
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("About").clicked() {
+                    self.show_about = true;
+                }
+
                 let checking = self.tools_rx.is_some();
+                let check_btn_label = if cfg!(feature = "bundled-ffmpeg")
+                    && self.tools.checked
+                    && !self.tools.all_present()
+                {
+                    "Retry"
+                } else {
+                    "Re-check"
+                };
                 if ui
-                    .add_enabled(!checking, egui::Button::new("Re-check"))
+                    .add_enabled(!checking, egui::Button::new(check_btn_label))
                     .clicked()
                 {
                     self.recheck_tools(ctx);
                 }
 
                 let (dot_color, status_text) = if !self.tools.checked {
-                    (MUTED, "Checking ffmpeg...")
+                    if cfg!(feature = "bundled-ffmpeg") {
+                        (WARNING, "Preparing encoder...")
+                    } else {
+                        (MUTED, "Checking ffmpeg...")
+                    }
                 } else if self.tools.all_present() {
-                    (SUCCESS, "ffmpeg & ffprobe ready")
+                    if cfg!(feature = "bundled-ffmpeg") {
+                        (SUCCESS, "Bundled encoder ready")
+                    } else {
+                        (SUCCESS, "ffmpeg & ffprobe ready")
+                    }
+                } else if cfg!(feature = "bundled-ffmpeg") {
+                    (DANGER, "Encoder setup failed")
                 } else {
                     (DANGER, "Missing dependencies")
                 };
@@ -509,12 +579,6 @@ impl RustEncoderApp {
 
         if self.tools.checked && !self.tools.all_present() {
             ui.add_space(6.0);
-            let missing = match (self.tools.ffmpeg_ok, self.tools.ffprobe_ok) {
-                (false, false) => "ffmpeg, ffprobe",
-                (false, true) => "ffmpeg",
-                (true, false) => "ffprobe",
-                (true, true) => unreachable!(),
-            };
             Frame::new()
                 .fill(Color32::from_rgb(64, 28, 28))
                 .stroke(Stroke::new(1.0, DANGER))
@@ -522,13 +586,65 @@ impl RustEncoderApp {
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new(format!(
-                            "Missing from PATH: {missing}. Install FFmpeg and ensure it is on your system PATH, then click Re-check."
-                        ))
-                        .color(Color32::from_rgb(255, 210, 210))
-                        .strong(),
-                    );
+                    if let Some(ref err) = self.tools.error {
+                        let mut retry_clicked = false;
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("Failed to prepare bundled FFmpeg")
+                                        .color(Color32::from_rgb(255, 220, 220))
+                                        .strong(),
+                                );
+                                ui.label(
+                                    RichText::new(err)
+                                        .color(Color32::from_rgb(255, 200, 200))
+                                        .size(12.0),
+                                );
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                if ui.button("Retry").clicked() {
+                                    retry_clicked = true;
+                                }
+                            });
+                        });
+                        if retry_clicked {
+                            self.recheck_tools(ctx);
+                        }
+                    } else {
+                        let missing = match (self.tools.ffmpeg_ok, self.tools.ffprobe_ok) {
+                            (false, false) => "ffmpeg, ffprobe",
+                            (false, true) => "ffmpeg",
+                            (true, false) => "ffprobe",
+                            (true, true) => unreachable!(),
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "Missing from PATH: {missing}. Install FFmpeg and ensure it is on your system PATH, then click Re-check."
+                            ))
+                            .color(Color32::from_rgb(255, 210, 210))
+                            .strong(),
+                        );
+                    }
+                });
+        } else if !self.tools.checked && cfg!(feature = "bundled-ffmpeg") {
+            ui.add_space(6.0);
+            Frame::new()
+                .fill(Color32::from_rgb(36, 40, 50))
+                .stroke(Stroke::new(1.0, CARD_BORDER))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(
+                                "Preparing encoder... verifying/extracting bundled ffmpeg and ffprobe.",
+                            )
+                            .color(Color32::from_rgb(220, 226, 236))
+                            .size(12.5),
+                        );
+                    });
                 });
         }
     }
@@ -674,6 +790,13 @@ impl RustEncoderApp {
                                 }
                             }
                             _ => match &item.status {
+                                FileStatus::WaitingForEncoder => {
+                                    ui.label(
+                                        RichText::new("Waiting for encoder preparation...")
+                                            .size(11.8)
+                                            .color(MUTED),
+                                    );
+                                }
                                 FileStatus::Probing => {
                                     ui.label(
                                         RichText::new("Reading metadata with ffprobe...")
@@ -698,6 +821,14 @@ impl RustEncoderApp {
                             clicked_remove = true;
                         }
                         match &item.status {
+                            FileStatus::WaitingForEncoder => {
+                                ui.label(
+                                    RichText::new("Preparing...")
+                                        .color(MUTED)
+                                        .size(12.0)
+                                        .strong(),
+                                );
+                            }
                             FileStatus::Probing => {
                                 ui.label(RichText::new("Probing...").color(MUTED).size(12.0).strong());
                             }
@@ -914,8 +1045,10 @@ impl RustEncoderApp {
             })
             .count();
 
-        let can_start =
-            !encoding && self.tools.ffmpeg_ok && ready_count > 0 && self.has_valid_target_size();
+        let can_start = !encoding
+            && self.tools.all_present()
+            && ready_count > 0
+            && self.has_valid_target_size();
 
         ui.horizontal(|ui| {
             let start_label = if ready_count > 1 {
@@ -1101,6 +1234,148 @@ impl RustEncoderApp {
             });
     }
 
+    fn render_about_window(&mut self, ctx: &egui::Context) {
+        if !self.show_about {
+            return;
+        }
+
+        let mut open = self.show_about;
+        egui::Window::new("About Rust Encoder")
+            .open(&mut open)
+            .resizable(true)
+            .collapsible(false)
+            .default_width(640.0)
+            .default_height(480.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Rust Encoder v{}",
+                        env!("CARGO_PKG_VERSION")
+                    ))
+                    .size(16.0)
+                    .strong()
+                    .color(Color32::WHITE),
+                );
+                ui.label(
+                    RichText::new("Lightweight desktop target-file-size video compressor.")
+                        .size(12.5)
+                        .color(MUTED),
+                );
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                let bundled = ffmpeg_bundle::bundled_info();
+                let mode_label = if bundled.is_some() {
+                    "Bundled static GPL build (embedded inside executable)"
+                } else {
+                    "System PATH FFmpeg"
+                };
+                let version_text = bundled
+                    .map(|b| b.version)
+                    .or(self.tools.ffmpeg_version.as_deref())
+                    .unwrap_or("Not detected");
+                let configure_text = bundled
+                    .map(|b| b.configure_flags)
+                    .or(self.tools.ffmpeg_configure.as_deref())
+                    .unwrap_or("Unavailable");
+                let source_url = bundled
+                    .map(|b| b.source_url)
+                    .unwrap_or(ffmpeg_bundle::DEFAULT_SOURCE_URL);
+
+                egui::Grid::new("about_ffmpeg_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("FFmpeg mode:").strong());
+                        ui.label(mode_label);
+                        ui.end_row();
+
+                        ui.label(RichText::new("FFmpeg version:").strong());
+                        ui.label(version_text);
+                        ui.end_row();
+
+                        if let Some(info) = bundled {
+                            ui.label(RichText::new("Bundle hash:").strong());
+                            ui.label(RichText::new(info.bundle_hash).monospace());
+                            ui.end_row();
+
+                            ui.label(RichText::new("Binary release:").strong());
+                            ui.hyperlink(info.build_url);
+                            ui.end_row();
+                        }
+
+                        ui.label(RichText::new("Corresponding source:").strong());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.hyperlink(source_url);
+                            if ui.small_button("Copy URL").clicked() {
+                                ctx.copy_text(source_url.to_string());
+                            }
+                        });
+                        ui.end_row();
+                    });
+
+                ui.add_space(10.0);
+                ui.label(RichText::new("Configure flags:").strong());
+                Frame::new()
+                    .fill(Color32::from_rgb(16, 18, 22))
+                    .stroke(Stroke::new(1.0, CARD_BORDER))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .id_salt("about_configure_scroll")
+                            .max_height(88.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(configure_text)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(205, 212, 222)),
+                                    )
+                                    .wrap()
+                                    .selectable(true),
+                                );
+                            });
+                    });
+
+                ui.add_space(10.0);
+                ui.label(RichText::new("FFmpeg License (GPL):").strong());
+                Frame::new()
+                    .fill(Color32::from_rgb(16, 18, 22))
+                    .stroke(Stroke::new(1.0, CARD_BORDER))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .id_salt("about_license_scroll")
+                            .max_height(210.0)
+                            .show(ui, |ui| {
+                                let license_text = bundled.map(|b| b.license_text).unwrap_or(
+                                    "This build uses FFmpeg from your system PATH rather than bundling it.\n\
+                                     When built with the `bundled-ffmpeg` feature (Windows release builds),\n\
+                                     the complete GNU General Public License (GPL) text shipped with the\n\
+                                     embedded FFmpeg binary is displayed here.\n\n\
+                                     FFmpeg is licensed under the LGPL 2.1+ or GPL 2+/3+ depending on\n\
+                                     build configuration. See https://ffmpeg.org/legal.html and the\n\
+                                     corresponding source link above.",
+                                );
+                                ui.label(
+                                    RichText::new(license_text)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(Color32::from_rgb(205, 212, 222)),
+                                );
+                            });
+                    });
+            });
+
+        self.show_about = open;
+    }
+
     fn handle_drag_and_drop(&mut self, ctx: &egui::Context) {
         let (dropped, hovering) = ctx.input(|i| {
             let dropped = if i.raw.dropped_files.is_empty() {
@@ -1179,6 +1454,7 @@ impl eframe::App for RustEncoderApp {
             });
 
         self.handle_drag_and_drop(&ctx);
+        self.render_about_window(&ctx);
     }
 }
 

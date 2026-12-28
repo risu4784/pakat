@@ -22,7 +22,7 @@ const MAX_LINE_BYTES: usize = 1024;
 const POLL_TIMEOUT: Duration = Duration::from_millis(60);
 
 /// Configures a `Command` so it does not spawn a console window on Windows.
-fn prepare_command(program: &str) -> Command {
+fn prepare_command(program: &Path) -> Command {
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
@@ -277,18 +277,26 @@ impl Default for EncodeSettings {
 pub struct ToolAvailability {
     pub checked: bool,
     pub ffmpeg_ok: bool,
+    pub ffmpeg_path: Option<PathBuf>,
     pub ffmpeg_version: Option<String>,
+    pub ffmpeg_configure: Option<String>,
     pub ffprobe_ok: bool,
+    pub ffprobe_path: Option<PathBuf>,
     pub ffprobe_version: Option<String>,
+    pub error: Option<String>,
 }
 
 impl ToolAvailability {
     pub fn all_present(&self) -> bool {
-        self.checked && self.ffmpeg_ok && self.ffprobe_ok
+        self.checked
+            && self.ffmpeg_ok
+            && self.ffprobe_ok
+            && self.ffmpeg_path.is_some()
+            && self.ffprobe_path.is_some()
     }
 }
 
-fn check_single_tool(program: &str) -> (bool, Option<String>) {
+fn check_single_tool(program: &Path) -> (bool, Option<String>, Option<String>) {
     match prepare_command(program)
         .arg("-version")
         .stdout(Stdio::piped())
@@ -301,22 +309,91 @@ fn check_single_tool(program: &str) -> (bool, Option<String>) {
                 .lines()
                 .next()
                 .map(|s| truncate_line(s.trim().to_string(), 160));
-            (true, first_line)
+            let configure = text
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("configuration:"))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            (true, first_line, configure)
         }
-        _ => (false, None),
+        _ => (false, None, None),
     }
 }
 
-/// Checks whether `ffmpeg` and `ffprobe` are reachable in `PATH`.
+/// Checks tool availability.
+///
+/// With `bundled-ffmpeg`, extracts (or verifies and reuses) the embedded binaries
+/// under `%LOCALAPPDATA%\RustEncoder\ffmpeg\<hash>\` and uses only those full paths.
+/// Without `bundled-ffmpeg`, checks `ffmpeg` and `ffprobe` on system `PATH`.
 pub fn check_tools() -> ToolAvailability {
-    let (ffmpeg_ok, ffmpeg_version) = check_single_tool("ffmpeg");
-    let (ffprobe_ok, ffprobe_version) = check_single_tool("ffprobe");
-    ToolAvailability {
-        checked: true,
-        ffmpeg_ok,
-        ffmpeg_version,
-        ffprobe_ok,
-        ffprobe_version,
+    #[cfg(feature = "bundled-ffmpeg")]
+    {
+        match crate::ffmpeg_bundle::ensure_bundled_tools() {
+            Ok(paths) => {
+                let (ffmpeg_ok, ffmpeg_version, ffmpeg_configure) =
+                    check_single_tool(&paths.ffmpeg);
+                let (ffprobe_ok, ffprobe_version, _) = check_single_tool(&paths.ffprobe);
+                let error = match (ffmpeg_ok, ffprobe_ok) {
+                    (true, true) => None,
+                    (false, false) => Some(format!(
+                        "Extracted bundled ffmpeg and ffprobe could not be executed from '{}'.",
+                        paths
+                            .ffmpeg
+                            .parent()
+                            .unwrap_or_else(|| Path::new("."))
+                            .display()
+                    )),
+                    (false, true) => Some(format!(
+                        "Extracted bundled ffmpeg could not be executed: '{}'.",
+                        paths.ffmpeg.display()
+                    )),
+                    (true, false) => Some(format!(
+                        "Extracted bundled ffprobe could not be executed: '{}'.",
+                        paths.ffprobe.display()
+                    )),
+                };
+                ToolAvailability {
+                    checked: true,
+                    ffmpeg_ok,
+                    ffmpeg_path: ffmpeg_ok.then_some(paths.ffmpeg),
+                    ffmpeg_version,
+                    ffmpeg_configure,
+                    ffprobe_ok,
+                    ffprobe_path: ffprobe_ok.then_some(paths.ffprobe),
+                    ffprobe_version,
+                    error,
+                }
+            }
+            Err(err) => ToolAvailability {
+                checked: true,
+                ffmpeg_ok: false,
+                ffmpeg_path: None,
+                ffmpeg_version: None,
+                ffmpeg_configure: None,
+                ffprobe_ok: false,
+                ffprobe_path: None,
+                ffprobe_version: None,
+                error: Some(err.to_string()),
+            },
+        }
+    }
+    #[cfg(not(feature = "bundled-ffmpeg"))]
+    {
+        let ffmpeg_bin = PathBuf::from("ffmpeg");
+        let ffprobe_bin = PathBuf::from("ffprobe");
+        let (ffmpeg_ok, ffmpeg_version, ffmpeg_configure) = check_single_tool(&ffmpeg_bin);
+        let (ffprobe_ok, ffprobe_version, _) = check_single_tool(&ffprobe_bin);
+        ToolAvailability {
+            checked: true,
+            ffmpeg_ok,
+            ffmpeg_path: ffmpeg_ok.then_some(ffmpeg_bin),
+            ffmpeg_version,
+            ffmpeg_configure,
+            ffprobe_ok,
+            ffprobe_path: ffprobe_ok.then_some(ffprobe_bin),
+            ffprobe_version,
+            error: None,
+        }
     }
 }
 
@@ -476,15 +553,15 @@ pub fn parse_ffprobe_json(json: &str, fallback_file_size: u64) -> Result<VideoMe
     })
 }
 
-/// Runs `ffprobe` on a video file and extracts its metadata.
-pub fn probe_video(path: &Path) -> Result<VideoMetadata> {
+/// Runs `ffprobe` (at the resolved `ffprobe_path`) on a video file and extracts its metadata.
+pub fn probe_video(path: &Path, ffprobe_path: &Path) -> Result<VideoMetadata> {
     if !path.exists() {
         bail!("File does not exist: {}", path.display());
     }
 
     let fallback_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
 
-    let output = prepare_command("ffprobe")
+    let output = prepare_command(ffprobe_path)
         .args([
             "-v",
             "quiet",
@@ -497,7 +574,7 @@ pub fn probe_video(path: &Path) -> Result<VideoMetadata> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .context("Failed to execute ffprobe. Is it installed and in PATH?")?;
+        .with_context(|| format!("Failed to execute ffprobe ('{}')", ffprobe_path.display()))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1096,13 +1173,15 @@ fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(
 }
 
 fn run_single_pass(
+    ffmpeg_path: &Path,
     pass: &PassSpec,
     duration_secs: f64,
     cancel: &AtomicBool,
     tx: &mpsc::Sender<EncoderEvent>,
     repaint: &(dyn Fn() + Send + Sync),
 ) -> Result<bool> {
-    let command_display = format_command_for_display("ffmpeg", &pass.args);
+    let ffmpeg_display = ffmpeg_path.to_string_lossy();
+    let command_display = format_command_for_display(&ffmpeg_display, &pass.args);
     let _ = tx.send(EncoderEvent::PassStarted {
         pass_index: pass.pass_index,
         total_passes: pass.total_passes,
@@ -1114,7 +1193,7 @@ fn run_single_pass(
         return Ok(true);
     }
 
-    let mut command = prepare_command("ffmpeg");
+    let mut command = prepare_command(ffmpeg_path);
     command
         .args(&pass.args)
         .stdin(Stdio::null())
@@ -1126,7 +1205,7 @@ fn run_single_pass(
 
     let child = command
         .spawn()
-        .context("Failed to start ffmpeg process. Is ffmpeg in PATH?")?;
+        .with_context(|| format!("Failed to start ffmpeg ('{}')", ffmpeg_path.display()))?;
     let mut guard = ChildGuard::new(child);
 
     let stdout = guard
@@ -1232,10 +1311,12 @@ fn run_single_pass(
     Ok(false)
 }
 
-/// Spawns a background thread that encodes a batch of videos sequentially.
+/// Spawns a background thread that encodes a batch of videos sequentially
+/// using the explicit `ffmpeg_path`.
 pub fn spawn_encode_batch(
     jobs: Vec<EncodeJob>,
     settings: EncodeSettings,
+    ffmpeg_path: PathBuf,
     repaint: Arc<dyn Fn() + Send + Sync>,
 ) -> EncodeHandle {
     let (tx, rx) = mpsc::channel();
@@ -1305,6 +1386,7 @@ pub fn spawn_encode_batch(
 
             for pass in &plan.passes {
                 match run_single_pass(
+                    &ffmpeg_path,
                     pass,
                     job.metadata.duration_secs,
                     &cancel_worker,

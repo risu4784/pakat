@@ -3,6 +3,7 @@
 mod app;
 mod calc;
 mod ffmpeg;
+mod ffmpeg_bundle;
 
 use eframe::egui;
 
