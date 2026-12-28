@@ -1,10 +1,10 @@
-# Rust Encoder
+# Pakat
 
 A lightweight desktop video compressor built in Rust (`eframe`/`egui`) for hitting a target file size, shipped on Windows as a single self-contained executable with FFmpeg embedded.
 
 ## Features
 
-- **Target file size workflow:** Enter a size in MB (or pick `8`, `25`, `50`, or `100` MB) and Rust Encoder calculates the video bitrate automatically, reserving 5% container overhead and warning on very low bitrates.
+- **Target file size workflow:** Enter a size in MB (or pick `8`, `25`, `50`, or `100` MB) and Pakat calculates the video bitrate automatically, reserving 5% container overhead and warning on very low bitrates.
 - **Multiple encoders:** `H.264 (CPU x264)` (2-pass default), `H.264 (NVIDIA NVENC)` (1-pass VBR), `H.265 (CPU x265)` (2-pass default), `H.265 (NVIDIA NVENC)` (1-pass VBR), and `Rewrap (Lossless copy)`.
 - **Audio & resolution controls:** Audio modes `96k`, `128k`, `160k`, `Copy`, and `Mute`; resolution downscaling to `Original`, `1080p`, `720p`, or `480p` (never upscales).
 - **Batch queue & metadata preview:** Drag and drop multiple videos or use **+ Add Videos...**; `ffprobe` inspects duration, resolution, video codec, file size, and audio details in the background.
@@ -26,7 +26,7 @@ On first launch, the bundled Windows release unpacks `ffmpeg.exe` and `ffprobe.e
 Each extracted binary is SHA-256 verified before use. Future launches reuse the cached copy after verifying its hash and automatically re-extract if a file is missing or corrupted.
 
 - **Windows SmartScreen:** Because `rust-encoder.exe` is unsigned, Windows SmartScreen may show a warning on first run. If you trust the download, choose **More info** -> **Run anyway**.
-- **Removing the cache:** Delete the `%LOCALAPPDATA%\RustEncoder\ffmpeg\` folder (or `%LOCALAPPDATA%\RustEncoder\`) when Rust Encoder is closed. It will be recreated if you run the bundled executable again.
+- **Removing the cache:** Delete the `%LOCALAPPDATA%\RustEncoder\ffmpeg\` folder (or `%LOCALAPPDATA%\RustEncoder\`) when Pakat is closed. It will be recreated if you run the bundled executable again.
 
 ## Usage
 
@@ -46,7 +46,7 @@ Each extracted binary is SHA-256 verified before use. Future launches reuse the 
 
 ### Using system FFmpeg (development)
 
-Without the `bundled-ffmpeg` feature, Rust Encoder runs `ffmpeg` and `ffprobe` from your system `PATH` and does not require embedded binaries:
+Without the `bundled-ffmpeg` feature, Pakat runs `ffmpeg` and `ffprobe` from your system `PATH` and does not require embedded binaries:
 
 ```sh
 cargo check
