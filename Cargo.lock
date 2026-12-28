@@ -2206,6 +2206,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pakat"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "eframe",
+ "rfd",
+ "serde",
+ "serde_json",
+ "sha2",
+ "zstd",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2561,19 +2574,6 @@ dependencies = [
  "wayland-protocols",
  "web-sys",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "rust-encoder"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "eframe",
- "rfd",
- "serde",
- "serde_json",
- "sha2",
- "zstd",
 ]
 
 [[package]]

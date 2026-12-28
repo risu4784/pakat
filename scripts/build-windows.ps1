@@ -132,7 +132,7 @@ try {
     Pop-Location
 }
 
-$ExePath = Join-Path $RepoRoot 'target\release\rust-encoder.exe'
+$ExePath = Join-Path $RepoRoot 'target\release\pakat.exe'
 if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
     throw "Expected release executable not found at $ExePath."
 }

@@ -4,39 +4,41 @@ A lightweight desktop video compressor built in Rust (`eframe`/`egui`) for hitti
 
 ## Features
 
-- **Target file size workflow:** Enter a size in MB (or pick `8`, `25`, `50`, or `100` MB) and Pakat calculates the video bitrate automatically, reserving 5% container overhead and warning on very low bitrates.
-- **Multiple encoders:** `H.264 (CPU x264)` (2-pass default), `H.264 (NVIDIA NVENC)` (1-pass VBR), `H.265 (CPU x265)` (2-pass default), `H.265 (NVIDIA NVENC)` (1-pass VBR), and `Rewrap (Lossless copy)`.
-- **Audio & resolution controls:** Audio modes `96k`, `128k`, `160k`, `Copy`, and `Mute`; resolution downscaling to `Original`, `1080p`, `720p`, or `480p` (never upscales).
-- **Batch queue & metadata preview:** Drag and drop multiple videos or use **+ Add Videos...**; `ffprobe` inspects duration, resolution, video codec, file size, and audio details in the background.
-- **Live progress & clean cancellation:** Real-time progress bar with pass, FPS, speed, and ETA. Cancelling or closing the window terminates the active FFmpeg process and removes temporary pass logs and partial outputs.
-- **Self-contained Windows build:** No separate FFmpeg install or `PATH` changes required.
+- Set a target size per output. Pakat uses each trimmed duration, subtracts audio bitrate and reserves 5% of the remaining bitrate for overhead. It warns below 100 kbps and flags targets too small for the audio. Actual output size can vary.
+- Arrange videos in one queue with thumbnails, metadata, individual trims, status and progress. Preview frames stay in memory. A missing preview does not prevent encoding.
+- Watch pass progress, FPS, speed and ETA. Cancelling or closing the window stops the queue and removes partial output and temporary pass logs.
 
 ## Download
 
-Download the single `rust-encoder.exe` from the [Releases](../../releases) page. No other files or FFmpeg installation are needed.
+Download the single `pakat.exe` from the [Releases](../../releases) page. No other files or FFmpeg installation are needed.
 
 ## First Run
 
 On first launch, the bundled Windows release unpacks `ffmpeg.exe` and `ffprobe.exe` in the background (showing **Preparing encoder...**) to:
 
 ```text
-%LOCALAPPDATA%\RustEncoder\ffmpeg\<content-hash>\
+%LOCALAPPDATA%\Pakat\ffmpeg\<content-hash>\
 ```
 
 Each extracted binary is SHA-256 verified before use. Future launches reuse the cached copy after verifying its hash and automatically re-extract if a file is missing or corrupted.
 
-- **Windows SmartScreen:** Because `rust-encoder.exe` is unsigned, Windows SmartScreen may show a warning on first run. If you trust the download, choose **More info** -> **Run anyway**.
-- **Removing the cache:** Delete the `%LOCALAPPDATA%\RustEncoder\ffmpeg\` folder (or `%LOCALAPPDATA%\RustEncoder\`) when Pakat is closed. It will be recreated if you run the bundled executable again.
+- **Windows SmartScreen:** Because `pakat.exe` is unsigned, Windows SmartScreen may show a warning on first run. If you trust the download, choose **More info** -> **Run anyway**.
+- **Removing the cache:** Delete the `%LOCALAPPDATA%\Pakat\ffmpeg\` folder (or `%LOCALAPPDATA%\Pakat\`) when Pakat is closed. It will be recreated if you run the bundled executable again.
 
 ## Usage
 
-1. **Add files:** Drag and drop one or more video files into the window, or click **+ Add Videos...**. Audio-only and unreadable files are rejected during probing.
-2. **Set target size:** Enter a target file size in MB or click one of the preset buttons (`8 MB`, `25 MB`, `50 MB`, `100 MB`).
-3. **Pick encoder:** Choose CPU `x264`/`x265` (with optional 2-pass encoding enabled by default), NVIDIA `NVENC` (1-pass VBR), or **Rewrap (Lossless copy)**.
-   - **Note:** `H.264 (NVIDIA NVENC)` and `H.265 (NVIDIA NVENC)` require a supported NVIDIA GPU and driver.
-4. **Choose audio & resolution:** Select the audio mode (`96k`, `128k`, `160k`, `Copy`, `Mute`) and optional downscale resolution (`Original`, `1080p`, `720p`, `480p`).
-5. **Output folder (optional):** Leave as default to save next to each input file with a `_compressed` suffix, or click **Browse...** to choose another folder.
-6. **Encode:** Click **Compress** (or **Compress N Videos**). You can view or copy the generated FFmpeg command and output log in the **FFmpeg Command & Log** drawer, or click **Cancel** at any time.
+1. Drag videos into the window or choose **+ Add Videos...**. Each row shows duration, dimensions, codec, size and audio details once probing finishes. Unreadable and audio-only files show **Failed** and are skipped.
+2. Select a row to edit its trim. Use **Up**, **Down**, **Remove** or **Clear** to organize the queue before encoding.
+3. Enter **Start** and **End** in `HH:MM:SS.mmm`. For a ten-second clip starting at five seconds, enter `00:00:05.000` and `00:00:15.000`. Start must precede end and both must fit within the video. Check the two thumbnails or choose **Reset trim** to restore the full range.
+4. Choose the shared settings below. **Browse...** sets one output folder. By default, each output goes beside its source with a `_compressed` suffix. Existing names get a numbered suffix so sources and previous outputs are preserved.
+5. Click **Compress** once probing finishes and all trims are valid. Pakat processes every successfully probed row in order, including previously completed rows. An encoding failure leaves the rest running. **Cancel** stops the active job and cancels remaining jobs. Completed outputs stay on disk. Open **FFmpeg Command & Log** for details or to copy generated commands.
+
+### Shared compression settings
+
+- **Target size** applies separately to each clip. Enter MB or choose 8, 25, 50 or 100 MB.
+- **Encoder** offers H.264 or H.265 on CPU (x264 or x265, two passes by default) or NVIDIA NVENC (one-pass VBR, requires a compatible GPU and driver).
+- **Rewrap (Lossless copy)** copies streams without re-encoding. It ignores target size, audio and resolution settings. Clean cuts require keyframes, so the actual cut can differ from the preview.
+- **Audio** offers AAC at 96, 128 or 160 kbps, Copy or Mute. **Resolution** keeps the original or downscales to 1080p, 720p or 480p without upscaling.
 
 ## Building from Source
 
@@ -68,9 +70,9 @@ This script downloads a pinned FFmpeg 9.1 win64 GPL static release archive, veri
 cargo build --release --features bundled-ffmpeg
 ```
 
-The resulting executable is written to `target/release/rust-encoder.exe`.
+The resulting executable is written to `target/release/pakat.exe`.
 
-For details on the architecture and verification, see [SPEC.md](SPEC.md).
+With both Windows tools in `ffmpeg-bin/`, run `cargo test real_trim_previews_and_two_pass_batch -- --ignored` to exercise previews, failure recovery and a two-pass trim on synthetic video.
 
 ## Third-Party Licenses
 

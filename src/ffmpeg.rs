@@ -11,7 +11,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 
 use crate::calc::{
-    DEFAULT_COPY_AUDIO_KBPS, calculate_bitrate, compute_overall_progress, estimate_eta_secs,
+    DEFAULT_COPY_AUDIO_KBPS, Trim, calculate_bitrate, compute_overall_progress, estimate_eta_secs,
+    timestamp,
 };
 
 #[cfg(windows)]
@@ -323,7 +324,7 @@ fn check_single_tool(program: &Path) -> (bool, Option<String>, Option<String>) {
 /// Checks tool availability.
 ///
 /// With `bundled-ffmpeg`, extracts (or verifies and reuses) the embedded binaries
-/// under `%LOCALAPPDATA%\RustEncoder\ffmpeg\<hash>\` and uses only those full paths.
+/// under `%LOCALAPPDATA%\Pakat\ffmpeg\<hash>\` and uses only those full paths.
 /// Without `bundled-ffmpeg`, checks `ffmpeg` and `ffprobe` on system `PATH`.
 pub fn check_tools() -> ToolAvailability {
     #[cfg(feature = "bundled-ffmpeg")]
@@ -398,9 +399,7 @@ pub fn check_tools() -> ToolAvailability {
 }
 
 /// Spawns `check_tools()` on a background thread so app startup never blocks the UI.
-pub fn spawn_check_tools(
-    repaint: Arc<dyn Fn() + Send + Sync>,
-) -> mpsc::Receiver<ToolAvailability> {
+pub fn spawn_check_tools(repaint: Arc<dyn Fn() + Send + Sync>) -> mpsc::Receiver<ToolAvailability> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let result = check_tools();
@@ -593,6 +592,43 @@ pub fn probe_video(path: &Path, ffprobe_path: &Path) -> Result<VideoMetadata> {
     parse_ffprobe_json(&json, fallback_size)
 }
 
+pub const PREVIEW_SIZE: [usize; 2] = [160, 90];
+
+/// Reverse the final second of scaled frames for the exclusive end point.
+pub fn preview(tool: &Path, input: &Path, ms: u64, end: bool) -> Option<Vec<u8>> {
+    let [w, h] = PREVIEW_SIZE;
+    let mut cmd = prepare_command(tool);
+    let seek = if end { ms.saturating_sub(1000) } else { ms };
+    cmd.args(["-nostdin", "-v", "error", "-ss", &timestamp(seek)]);
+    let mut filter = format!(
+        "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
+    );
+    if end {
+        cmd.args(["-t", &timestamp(ms - seek)]);
+        filter.push_str(",reverse");
+    }
+    let output = cmd
+        .arg("-i")
+        .arg(input)
+        .args([
+            "-an",
+            "-sn",
+            "-vf",
+            &filter,
+            "-frames:v",
+            "1",
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    (output.status.success() && output.stdout.len() == w * h * 3).then_some(output.stdout)
+}
+
 /// Computes the destination output path for an input video, avoiding in-place overwrite.
 pub fn build_output_path(input: &Path, output_dir: Option<&Path>, encoder: Encoder) -> PathBuf {
     let parent = output_dir
@@ -662,15 +698,19 @@ fn null_device() -> &'static str {
     if cfg!(windows) { "NUL" } else { "/dev/null" }
 }
 
-fn push_base_args(args: &mut Vec<String>, input_str: &str, scale_filter: Option<&str>) {
+fn push_base_args(args: &mut Vec<String>, input_str: &str, scale_filter: Option<&str>, trim: Trim) {
     args.extend([
         "-hide_banner".to_string(),
         "-y".to_string(),
         "-progress".to_string(),
         "pipe:1".to_string(),
         "-nostats".to_string(),
+        "-ss".to_string(),
+        timestamp(trim.start_ms),
         "-i".to_string(),
         input_str.to_string(),
+        "-t".to_string(),
+        timestamp(trim.end_ms - trim.start_ms),
     ]);
     if let Some(vf) = scale_filter {
         args.push("-vf".to_string());
@@ -730,7 +770,7 @@ fn make_unique_pass_token() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("rust_encoder_pass_{}_{nanos}", std::process::id())
+    format!("pakat_pass_{}_{nanos}", std::process::id())
 }
 
 fn to_absolute(path: &Path) -> PathBuf {
@@ -748,13 +788,19 @@ pub fn build_encode_plan(
     input: &Path,
     meta: &VideoMetadata,
     settings: &EncodeSettings,
+    trim: Trim,
 ) -> Result<EncodePlan> {
+    trim.validate(meta.duration_secs)?;
     let abs_input = to_absolute(input);
-    let output_path = build_output_path(&abs_input, settings.output_dir.as_deref(), settings.encoder);
+    let output_path =
+        build_output_path(&abs_input, settings.output_dir.as_deref(), settings.encoder);
     let abs_output = to_absolute(&output_path);
 
     if paths_match(&abs_input, &abs_output) {
-        bail!("Output path cannot match input path: {}", abs_output.display());
+        bail!(
+            "Output path cannot match input path: {}",
+            abs_output.display()
+        );
     }
 
     let input_str = abs_input.to_string_lossy().into_owned();
@@ -762,7 +808,7 @@ pub fn build_encode_plan(
 
     if settings.encoder.is_rewrap() {
         let mut args = Vec::with_capacity(14);
-        push_base_args(&mut args, &input_str, None);
+        push_base_args(&mut args, &input_str, None, trim);
         args.push("-c".to_string());
         args.push("copy".to_string());
         append_faststart_if_mp4(&mut args, &abs_output);
@@ -784,7 +830,7 @@ pub fn build_encode_plan(
     let audio_kbps = settings
         .audio_mode
         .effective_kbps(meta.has_audio, meta.audio_bitrate_kbps);
-    let bitrate_plan = calculate_bitrate(settings.target_mb, meta.duration_secs, audio_kbps)?;
+    let bitrate_plan = calculate_bitrate(settings.target_mb, trim.seconds(), audio_kbps)?;
     let video_kbps = bitrate_plan.video_kbps_rounded;
     let video_rate = format!("{video_kbps}k");
     let scale_filter = settings.resolution.scale_filter(meta.height);
@@ -807,8 +853,18 @@ pub fn build_encode_plan(
             _ => Vec::new(),
         };
 
+        // Encoders can leave unfinished stats files behind if killed mid-pass.
+        let cleanup_files = cleanup_files
+            .into_iter()
+            .flat_map(|path| {
+                let mut temporary = path.as_os_str().to_owned();
+                temporary.push(".temp");
+                [path, PathBuf::from(temporary)]
+            })
+            .collect();
+
         let mut pass1 = Vec::with_capacity(22);
-        push_base_args(&mut pass1, &input_str, scale_filter.as_deref());
+        push_base_args(&mut pass1, &input_str, scale_filter.as_deref(), trim);
         pass1.extend([
             "-c:v".to_string(),
             settings.encoder.codec_arg().to_string(),
@@ -824,7 +880,7 @@ pub fn build_encode_plan(
         ]);
 
         let mut pass2 = Vec::with_capacity(24);
-        push_base_args(&mut pass2, &input_str, scale_filter.as_deref());
+        push_base_args(&mut pass2, &input_str, scale_filter.as_deref(), trim);
         pass2.extend([
             "-c:v".to_string(),
             settings.encoder.codec_arg().to_string(),
@@ -857,7 +913,7 @@ pub fn build_encode_plan(
         })
     } else {
         let mut args = Vec::with_capacity(26);
-        push_base_args(&mut args, &input_str, scale_filter.as_deref());
+        push_base_args(&mut args, &input_str, scale_filter.as_deref(), trim);
         args.push("-c:v".to_string());
         args.push(settings.encoder.codec_arg().to_string());
 
@@ -1010,6 +1066,7 @@ pub struct EncodeJob {
     pub queue_index: usize,
     pub input_path: PathBuf,
     pub metadata: VideoMetadata,
+    pub trim: Trim,
 }
 
 #[derive(Debug, Clone)]
@@ -1311,6 +1368,37 @@ fn run_single_pass(
     Ok(false)
 }
 
+/// Only allow FFmpeg and cancellation cleanup to touch a newly reserved file.
+fn reserve_output(plan: &mut EncodePlan) -> Result<()> {
+    let base = &plan.output_path;
+    let stem = base
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .context("Invalid output name")?;
+    let ext = base
+        .extension()
+        .and_then(|s| s.to_str())
+        .context("Invalid extension")?;
+    for n in 0..10000 {
+        let path = if n == 0 {
+            base.clone()
+        } else {
+            base.with_file_name(format!("{stem}_{n}.{ext}"))
+        };
+        let name = path.to_str().context("Invalid output path")?;
+        match std::fs::File::create_new(&path) {
+            Ok(_) => {
+                *plan.passes.last_mut().unwrap().args.last_mut().unwrap() = name.to_owned();
+                plan.output_path = path;
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    bail!("No free output name for {}", base.display())
+}
+
 /// Spawns a background thread that encodes a batch of videos sequentially
 /// using the explicit `ffmpeg_path`.
 pub fn spawn_encode_batch(
@@ -1341,18 +1429,19 @@ pub fn spawn_encode_batch(
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| job.input_path.display().to_string());
 
-            let plan = match build_encode_plan(&job.input_path, &job.metadata, &settings) {
-                Ok(p) => p,
-                Err(err) => {
-                    failed += 1;
-                    let _ = tx.send(EncoderEvent::FileFailed {
-                        queue_index: job.queue_index,
-                        error: err.to_string(),
-                    });
-                    repaint();
-                    continue;
-                }
-            };
+            let mut plan =
+                match build_encode_plan(&job.input_path, &job.metadata, &settings, job.trim) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        failed += 1;
+                        let _ = tx.send(EncoderEvent::FileFailed {
+                            queue_index: job.queue_index,
+                            error: err.to_string(),
+                        });
+                        repaint();
+                        continue;
+                    }
+                };
 
             if let Some(parent) = plan.output_path.parent()
                 && let Err(err) = std::fs::create_dir_all(parent)
@@ -1360,7 +1449,20 @@ pub fn spawn_encode_batch(
                 failed += 1;
                 let _ = tx.send(EncoderEvent::FileFailed {
                     queue_index: job.queue_index,
-                    error: format!("Could not create output folder '{}': {err}", parent.display()),
+                    error: format!(
+                        "Could not create output folder '{}': {err}",
+                        parent.display()
+                    ),
+                });
+                repaint();
+                continue;
+            }
+
+            if let Err(err) = reserve_output(&mut plan) {
+                failed += 1;
+                let _ = tx.send(EncoderEvent::FileFailed {
+                    queue_index: job.queue_index,
+                    error: format!("Cannot reserve output: {err}"),
                 });
                 repaint();
                 continue;
@@ -1388,7 +1490,7 @@ pub fn spawn_encode_batch(
                 match run_single_pass(
                     &ffmpeg_path,
                     pass,
-                    job.metadata.duration_secs,
+                    job.trim.seconds(),
                     &cancel_worker,
                     &tx,
                     repaint.as_ref(),
@@ -1466,6 +1568,178 @@ mod tests {
     }
 
     #[test]
+    fn trimmed_rate_and_range_match_across_passes() {
+        let trim = Trim {
+            start_ms: 1234,
+            end_ms: 11234,
+        };
+        for encoder in Encoder::ALL {
+            let settings = EncodeSettings {
+                encoder,
+                target_mb: 1.0,
+                ..Default::default()
+            };
+            let plan =
+                build_encode_plan(Path::new("clip.mp4"), &sample_meta(), &settings, trim).unwrap();
+            assert_eq!(plan.video_kbps, (!encoder.is_rewrap()).then_some(656));
+            for pass in plan.passes {
+                assert!(
+                    pass.args
+                        .windows(3)
+                        .any(|w| w == ["-ss", "00:00:01.234", "-i"])
+                );
+                assert!(pass.args.windows(2).any(|w| w == ["-t", "00:00:10.000"]));
+            }
+        }
+    }
+
+    fn jobs(dir: &Path) -> Vec<EncodeJob> {
+        (0..2)
+            .map(|queue_index| EncodeJob {
+                queue_index,
+                input_path: dir.join(format!("clip{queue_index}.mp4")),
+                metadata: sample_meta(),
+                trim: Trim::full(60.0),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn batch_continues_after_failure_and_preserves_existing_source() {
+        let dir = std::env::temp_dir().join(make_unique_pass_token());
+        std::fs::create_dir(&dir).unwrap();
+        let source = dir.join("clip0_compressed.mp4");
+        std::fs::write(&source, b"source").unwrap();
+        let handle = spawn_encode_batch(
+            jobs(&dir),
+            Default::default(),
+            dir.join("missing-encoder"),
+            Arc::new(|| {}),
+        );
+        let mut order = Vec::new();
+        for event in handle.rx.iter() {
+            match event {
+                EncoderEvent::FileStarted {
+                    queue_index,
+                    output_path,
+                    ..
+                } => {
+                    if queue_index == 0 {
+                        assert_eq!(output_path, dir.join("clip0_compressed_1.mp4"));
+                    }
+                    order.push((queue_index, true));
+                }
+                EncoderEvent::FileFailed { queue_index, .. } => order.push((queue_index, false)),
+                _ => {}
+            }
+        }
+        assert_eq!(order, [(0, true), (0, false), (1, true), (1, false)]);
+        assert_eq!(std::fs::read(&source).unwrap(), b"source");
+        std::fs::remove_file(source).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn cancelling_active_file_stops_the_batch() {
+        let dir = std::env::temp_dir().join(make_unique_pass_token());
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let worker_gate = gate.clone();
+        let first = AtomicBool::new(true);
+        let handle = spawn_encode_batch(
+            jobs(&dir),
+            Default::default(),
+            dir.join("missing-encoder"),
+            Arc::new(move || {
+                if first.swap(false, Ordering::Relaxed) {
+                    worker_gate.wait();
+                }
+            }),
+        );
+        let started = handle.rx.recv().unwrap();
+        handle.cancel();
+        gate.wait();
+        assert!(matches!(
+            started,
+            EncoderEvent::FileStarted { queue_index: 0, .. }
+        ));
+        let events: Vec<_> = handle.rx.iter().collect();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, EncoderEvent::FileStarted { .. }))
+        );
+        assert!(matches!(
+            events.last(),
+            Some(EncoderEvent::BatchFinished {
+                cancelled: true,
+                failed: 0,
+                ..
+            })
+        ));
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg and ffprobe in ffmpeg-bin"]
+    fn real_trim_previews_and_two_pass_batch() {
+        let tool = to_absolute(Path::new("ffmpeg-bin/ffmpeg.exe"));
+        let probe = to_absolute(Path::new("ffmpeg-bin/ffprobe.exe"));
+        let dir = std::env::temp_dir().join(make_unique_pass_token());
+        std::fs::create_dir(&dir).unwrap();
+        let mut batch = jobs(&dir);
+        let input = batch[1].input_path.clone();
+        assert!(
+            prepare_command(&tool)
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=320x180:rate=25:duration=3",
+                    "-c:v",
+                    "libx264"
+                ])
+                .arg(&input)
+                .status()
+                .unwrap()
+                .success()
+        );
+        batch[1].metadata = probe_video(&input, &probe).unwrap();
+        batch[1].trim = Trim {
+            start_ms: 1000,
+            end_ms: 3000,
+        };
+        assert_ne!(
+            preview(&tool, &input, 1000, false).unwrap(),
+            preview(&tool, &input, 3000, true).unwrap()
+        );
+        let settings = EncodeSettings {
+            target_mb: 0.1,
+            ..Default::default()
+        };
+        let handle = spawn_encode_batch(batch, settings, tool, Arc::new(|| {}));
+        let events: Vec<_> = handle.rx.iter().collect();
+        assert!(
+            matches!(
+                events.last(),
+                Some(EncoderEvent::BatchFinished {
+                    completed: 1,
+                    failed: 1,
+                    cancelled: false
+                })
+            ),
+            "{events:?}"
+        );
+        let output = dir.join("clip1_compressed.mp4");
+        let meta = probe_video(&output, &probe).unwrap();
+        assert!((meta.duration_secs - 2.0).abs() < 0.05);
+        std::fs::remove_file(input).unwrap();
+        std::fs::remove_file(output).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn parses_ffprobe_json_accurately() {
         let json = r#"{
             "streams": [
@@ -1506,8 +1780,13 @@ mod tests {
             resolution: Resolution::P720,
             output_dir: None,
         };
-        let plan =
-            build_encode_plan(Path::new("input.mp4"), &sample_meta(), &settings).expect("plan");
+        let plan = build_encode_plan(
+            Path::new("input.mp4"),
+            &sample_meta(),
+            &settings,
+            Trim::full(60.0),
+        )
+        .expect("plan");
         assert_eq!(plan.passes.len(), 1);
         let args = &plan.passes[0].args;
         assert!(args.windows(2).any(|w| w == ["-c:v", "h264_nvenc"]));
@@ -1527,8 +1806,13 @@ mod tests {
             resolution: Resolution::Original,
             output_dir: None,
         };
-        let plan =
-            build_encode_plan(Path::new("input.mp4"), &sample_meta(), &settings).expect("plan");
+        let plan = build_encode_plan(
+            Path::new("input.mp4"),
+            &sample_meta(),
+            &settings,
+            Trim::full(60.0),
+        )
+        .expect("plan");
         assert_eq!(plan.passes.len(), 2);
         assert!(plan.passes[0].args.windows(2).any(|w| w == ["-pass", "1"]));
         assert!(plan.passes[0].args.contains(&"-an".to_string()));
@@ -1546,8 +1830,13 @@ mod tests {
             resolution: Resolution::Original,
             output_dir: None,
         };
-        let plan =
-            build_encode_plan(Path::new("input.mp4"), &sample_meta(), &settings).expect("plan");
+        let plan = build_encode_plan(
+            Path::new("input.mp4"),
+            &sample_meta(),
+            &settings,
+            Trim::full(60.0),
+        )
+        .expect("plan");
         assert_eq!(plan.passes.len(), 2);
         assert!(
             plan.passes[0]
@@ -1570,8 +1859,13 @@ mod tests {
             encoder: Encoder::Rewrap,
             ..EncodeSettings::default()
         };
-        let plan =
-            build_encode_plan(Path::new("clip.mkv"), &sample_meta(), &settings).expect("plan");
+        let plan = build_encode_plan(
+            Path::new("clip.mkv"),
+            &sample_meta(),
+            &settings,
+            Trim::full(60.0),
+        )
+        .expect("plan");
         assert_eq!(plan.passes.len(), 1);
         assert!(plan.passes[0].args.windows(2).any(|w| w == ["-c", "copy"]));
         assert!(

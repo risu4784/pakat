@@ -22,6 +22,84 @@ pub struct BitratePlan {
     pub is_very_low: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Trim {
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+pub fn timestamp(ms: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        ms / 3600000,
+        ms / 60000 % 60,
+        ms / 1000 % 60,
+        ms % 1000
+    )
+}
+
+fn parse_timestamp(text: &str) -> Option<u64> {
+    let (hours, rest) = text.split_once(':')?;
+    let (minutes, rest) = rest.split_once(':')?;
+    let (seconds, millis) = rest.split_once('.')?;
+    if hours.len() < 2
+        || minutes.len() != 2
+        || seconds.len() != 2
+        || millis.len() != 3
+        || ![hours, minutes, seconds, millis]
+            .iter()
+            .all(|s| s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let m = minutes.parse::<u64>().ok()?;
+    let s = seconds.parse::<u64>().ok()?;
+    if m >= 60 || s >= 60 {
+        return None;
+    }
+    hours
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(3600000)?
+        .checked_add(m * 60000 + s * 1000 + millis.parse::<u64>().ok()?)
+}
+
+impl Trim {
+    pub fn full(duration: f64) -> Self {
+        let mut end_ms = (duration * 1000.0).round() as u64;
+        if end_ms as f64 / 1000.0 > duration {
+            end_ms = end_ms.saturating_sub(1);
+        }
+        Self {
+            start_ms: 0,
+            end_ms,
+        }
+    }
+
+    pub fn parse(start: &str, end: &str, duration: f64) -> Result<Self> {
+        let (Some(start_ms), Some(end_ms)) = (parse_timestamp(start), parse_timestamp(end)) else {
+            bail!("Use HH:MM:SS.mmm for both times.");
+        };
+        let trim = Self { start_ms, end_ms };
+        trim.validate(duration)?;
+        Ok(trim)
+    }
+
+    pub fn validate(self, duration: f64) -> Result<()> {
+        if self.start_ms >= self.end_ms {
+            bail!("Start must be earlier than end.");
+        }
+        if !duration.is_finite() || self.end_ms as f64 / 1000.0 > duration {
+            bail!("End exceeds the source duration.");
+        }
+        Ok(())
+    }
+
+    pub fn seconds(self) -> f64 {
+        (self.end_ms - self.start_ms) as f64 / 1000.0
+    }
+}
+
 /// Calculates required video bitrate in kbps from target file size (MB),
 /// duration (seconds), and audio bitrate (kbps).
 ///
@@ -72,11 +150,7 @@ pub fn calculate_bitrate(
 }
 
 /// Estimates remaining seconds for the current pass based on encoding speed multiplier.
-pub fn estimate_eta_secs(
-    duration_secs: f64,
-    current_secs: f64,
-    speed: Option<f64>,
-) -> Option<f64> {
+pub fn estimate_eta_secs(duration_secs: f64, current_secs: f64, speed: Option<f64>) -> Option<f64> {
     let speed = speed?;
     if !duration_secs.is_finite() || duration_secs <= 0.0 || !speed.is_finite() || speed <= 0.01 {
         return None;
@@ -138,6 +212,30 @@ pub fn parse_target_mb(raw: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_trim_boundaries_and_format() {
+        let end = "00:01:00.001";
+        for start in [
+            "00:00:60.000",
+            "00:60:00.000",
+            "0:00:00.000",
+            "00:00:00.00",
+            "-1:00:00.000",
+            "9999999999999999999:00:00.000",
+            end,
+            "00:01:01.000",
+        ] {
+            assert!(Trim::parse(start, end, 62.0).is_err());
+        }
+        assert!(Trim::parse("00:00:00.000", end, 60.0).is_err());
+        assert_eq!(
+            Trim::parse("00:00:00.001", end, 60.001).unwrap().seconds(),
+            60.0
+        );
+        assert_eq!(timestamp(Trim::full(3661.1239).end_ms), "01:01:01.123");
+        assert_eq!(Trim::full(1.001).end_ms, 1001);
+    }
 
     #[test]
     fn calculates_exact_target_bitrate_formula() {

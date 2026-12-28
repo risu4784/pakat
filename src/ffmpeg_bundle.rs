@@ -77,7 +77,7 @@ pub fn bundled_info() -> Option<BundledInfo> {
     }
 }
 
-/// Returns the cache root directory: `%LOCALAPPDATA%\RustEncoder\ffmpeg` on Windows.
+/// Returns the cache root directory: `%LOCALAPPDATA%\Pakat\ffmpeg` on Windows.
 #[cfg(feature = "bundled-ffmpeg")]
 pub fn cache_base_dir() -> Result<PathBuf> {
     #[cfg(windows)]
@@ -86,7 +86,7 @@ pub fn cache_base_dir() -> Result<PathBuf> {
             .filter(|v| !v.is_empty())
             .context("LOCALAPPDATA environment variable is not set; cannot extract bundled FFmpeg.")?;
         Ok(PathBuf::from(local_app_data)
-            .join("RustEncoder")
+            .join("Pakat")
             .join("ffmpeg"))
     }
     #[cfg(not(windows))]
@@ -100,7 +100,7 @@ pub fn cache_base_dir() -> Result<PathBuf> {
                     .map(|h| PathBuf::from(h).join(".cache"))
             })
             .context("Neither XDG_CACHE_HOME nor HOME is set; cannot extract bundled FFmpeg.")?;
-        Ok(base.join("RustEncoder").join("ffmpeg"))
+        Ok(base.join("Pakat").join("ffmpeg"))
     }
 }
 
@@ -353,7 +353,7 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("rust_encoder_test_{label}_{pid}_{nanos}_{seq}"));
+            let path = std::env::temp_dir().join(format!("pakat_test_{label}_{pid}_{nanos}_{seq}"));
             fs::create_dir_all(&path).expect("create test temp dir");
             Self(path)
         }

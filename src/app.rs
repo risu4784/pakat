@@ -7,7 +7,8 @@ use std::time::Duration;
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
 
 use crate::calc::{
-    calculate_bitrate, format_bytes_mb, format_duration, format_eta, parse_target_mb,
+    Trim, calculate_bitrate, format_bytes_mb, format_duration, format_eta, parse_target_mb,
+    timestamp,
 };
 use crate::ffmpeg::{
     AudioMode, EncodeHandle, EncodeJob, EncodeSettings, Encoder, EncoderEvent, Resolution,
@@ -31,25 +32,112 @@ const CARD_BORDER: Color32 = Color32::from_rgb(48, 53, 64);
 enum FileStatus {
     WaitingForEncoder,
     Probing,
-    Ready,
+    Queued,
     Encoding,
     Done { size_label: String },
     Failed(String),
     Cancelled,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Default)]
+struct Preview {
+    requested: Option<u64>,
+    texture: Option<egui::TextureHandle>,
+}
+
+impl Preview {
+    fn show(&self, ui: &mut egui::Ui) {
+        let size = Vec2::new(112.0, 63.0);
+        if let Some(texture) = &self.texture {
+            ui.image((texture.id(), size));
+        } else {
+            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            ui.painter().rect_filled(rect, 4.0, Color32::BLACK);
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "No preview",
+                egui::FontId::proportional(12.0),
+                MUTED,
+            );
+        }
+    }
+}
+
 struct QueueItem {
+    id: u64,
     path: PathBuf,
     file_name: String,
     status: FileStatus,
     metadata: Option<VideoMetadata>,
     meta_summary: Option<String>,
+    start: String,
+    end: String,
+    previews: [Preview; 2],
+    fraction: f32,
+}
+
+impl QueueItem {
+    fn reset_trim(&mut self) {
+        if let Some(meta) = &self.metadata {
+            self.start = timestamp(0);
+            self.end = timestamp(Trim::full(meta.duration_secs).end_ms);
+        }
+    }
+    fn trim(&self) -> anyhow::Result<Trim> {
+        let duration = self
+            .metadata
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Waiting for metadata"))?
+            .duration_secs;
+        Trim::parse(&self.start, &self.end, duration)
+    }
+}
+
+fn batch_jobs(queue: &[QueueItem]) -> anyhow::Result<Vec<EncodeJob>> {
+    queue
+        .iter()
+        .enumerate()
+        .filter_map(|(queue_index, item)| {
+            let metadata = item.metadata.as_ref()?;
+            Some(item.trim().map(|trim| EncodeJob {
+                queue_index,
+                input_path: item.path.clone(),
+                metadata: metadata.clone(),
+                trim,
+            }))
+        })
+        .collect()
+}
+
+enum QueueEdit {
+    Move(usize, usize),
+    Remove(usize),
+}
+
+impl QueueEdit {
+    fn apply(self, queue: &mut Vec<QueueItem>, selected: &mut Option<u64>) {
+        match self {
+            Self::Move(from, to) => queue.swap(from, to),
+            Self::Remove(idx) => {
+                let removed = queue.remove(idx);
+                if Some(removed.id) == *selected {
+                    *selected = queue.get(idx).or_else(|| queue.last()).map(|i| i.id);
+                }
+            }
+        }
+    }
+}
+
+struct PreviewResult {
+    id: u64,
+    point: usize,
+    ms: u64,
+    pixels: Option<Vec<u8>>,
 }
 
 struct ProbeResult {
-    queue_index: usize,
-    path: PathBuf,
+    id: u64,
     result: Result<VideoMetadata, String>,
 }
 
@@ -69,12 +157,15 @@ struct LiveProgress {
     summary_color: Option<Color32>,
 }
 
-pub struct RustEncoderApp {
+pub struct PakatApp {
     tools: ToolAvailability,
     tools_rx: Option<mpsc::Receiver<ToolAvailability>>,
 
     settings: EncodeSettings,
     queue: Vec<QueueItem>,
+    next_id: u64,
+    selected: Option<u64>,
+    preview_rx: Option<mpsc::Receiver<PreviewResult>>,
     progress: LiveProgress,
 
     probe_tx: mpsc::Sender<ProbeResult>,
@@ -88,7 +179,7 @@ pub struct RustEncoderApp {
     show_about: bool,
 }
 
-impl Drop for RustEncoderApp {
+impl Drop for PakatApp {
     fn drop(&mut self) {
         if let Some(mut handle) = self.encode_handle.take() {
             handle.shutdown();
@@ -96,7 +187,7 @@ impl Drop for RustEncoderApp {
     }
 }
 
-impl RustEncoderApp {
+impl PakatApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         configure_visuals(&cc.egui_ctx);
 
@@ -112,6 +203,9 @@ impl RustEncoderApp {
             tools_rx: Some(tools_rx),
             settings,
             queue: Vec::new(),
+            next_id: 0,
+            selected: None,
+            preview_rx: None,
             progress: LiveProgress::default(),
             probe_tx,
             probe_rx,
@@ -127,22 +221,12 @@ impl RustEncoderApp {
         self.encode_handle.is_some()
     }
 
-    fn start_probe(
-        &self,
-        queue_index: usize,
-        path: PathBuf,
-        ffprobe_path: PathBuf,
-        ctx: &egui::Context,
-    ) {
+    fn start_probe(&self, id: u64, path: PathBuf, ffprobe_path: PathBuf, ctx: &egui::Context) {
         let tx = self.probe_tx.clone();
         let ctx_clone = ctx.clone();
         thread::spawn(move || {
             let result = probe_video(&path, &ffprobe_path).map_err(|e| e.to_string());
-            let _ = tx.send(ProbeResult {
-                queue_index,
-                path,
-                result,
-            });
+            let _ = tx.send(ProbeResult { id, result });
             ctx_clone.request_repaint();
         });
     }
@@ -162,7 +246,15 @@ impl RustEncoderApp {
                 .unwrap_or_else(|| path.display().to_string());
 
             let queue_index = self.queue.len();
+            let id = self.next_id;
+            self.next_id += 1;
+            self.selected.get_or_insert(id);
             self.queue.push(QueueItem {
+                id,
+                start: String::new(),
+                end: String::new(),
+                previews: Default::default(),
+                fraction: 0.0,
                 path: path.clone(),
                 file_name,
                 status: FileStatus::Probing,
@@ -173,7 +265,7 @@ impl RustEncoderApp {
             if !self.tools.checked {
                 self.queue[queue_index].status = FileStatus::WaitingForEncoder;
             } else if let Some(ffprobe_path) = self.tools.ffprobe_path.clone() {
-                self.start_probe(queue_index, path, ffprobe_path, ctx);
+                self.start_probe(id, path, ffprobe_path, ctx);
             } else {
                 let msg = if let Some(ref err) = self.tools.error {
                     format!("Bundled ffprobe unavailable: {err}")
@@ -192,7 +284,9 @@ impl RustEncoderApp {
         self.tools.checked = false;
         self.tools.error = None;
         for item in &mut self.queue {
-            if matches!(&item.status, FileStatus::Failed(msg) if msg.contains("ffprobe")) {
+            if item.metadata.is_none()
+                && matches!(&item.status, FileStatus::Failed(msg) if msg.contains("ffprobe"))
+            {
                 item.status = FileStatus::WaitingForEncoder;
             }
         }
@@ -219,7 +313,9 @@ impl RustEncoderApp {
                             .enumerate()
                             .filter_map(|(idx, item)| match &item.status {
                                 FileStatus::WaitingForEncoder => Some((idx, item.path.clone())),
-                                FileStatus::Failed(msg) if msg.contains("ffprobe") => {
+                                FileStatus::Failed(msg)
+                                    if item.metadata.is_none() && msg.contains("ffprobe") =>
+                                {
                                     Some((idx, item.path.clone()))
                                 }
                                 _ => None,
@@ -228,7 +324,7 @@ impl RustEncoderApp {
 
                         for (idx, path) in to_probe {
                             self.queue[idx].status = FileStatus::Probing;
-                            self.start_probe(idx, path, ffprobe_path.clone(), ctx);
+                            self.start_probe(self.queue[idx].id, path, ffprobe_path.clone(), ctx);
                         }
                     } else {
                         let err_msg = if let Some(ref err) = self.tools.error {
@@ -258,18 +354,7 @@ impl RustEncoderApp {
 
     fn poll_probe_results(&mut self) {
         while let Ok(msg) = self.probe_rx.try_recv() {
-            let idx = if self
-                .queue
-                .get(msg.queue_index)
-                .is_some_and(|item| item.path == msg.path)
-            {
-                Some(msg.queue_index)
-            } else {
-                self.queue.iter().position(|item| item.path == msg.path)
-            };
-
-            if let Some(i) = idx {
-                let item = &mut self.queue[i];
+            if let Some(item) = self.queue.iter_mut().find(|item| item.id == msg.id) {
                 match msg.result {
                     Ok(meta) => {
                         item.meta_summary = Some(format!(
@@ -281,13 +366,68 @@ impl RustEncoderApp {
                             meta.audio_label(),
                         ));
                         item.metadata = Some(meta);
-                        item.status = FileStatus::Ready;
+                        item.reset_trim();
+                        item.status = FileStatus::Queued;
                     }
                     Err(err) => {
                         item.meta_summary = None;
                         item.status = FileStatus::Failed(err);
                     }
                 }
+            }
+        }
+    }
+
+    // Keep at most one decoder active. Removed items and obsolete seeks have no backlog.
+    fn poll_previews(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.preview_rx {
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return,
+                Ok(msg) => {
+                    if let Some(item) = self.queue.iter_mut().find(|i| i.id == msg.id)
+                        && item.previews[msg.point].requested == Some(msg.ms)
+                        && let Some(rgb) = msg.pixels
+                    {
+                        let image = egui::ColorImage::from_rgb(crate::ffmpeg::PREVIEW_SIZE, &rgb);
+                        item.previews[msg.point].texture =
+                            Some(ctx.load_texture("video preview", image, Default::default()));
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+            self.preview_rx = None;
+        }
+        let Some(tool) = self.tools.ffmpeg_path.clone() else {
+            return;
+        };
+        for item in &mut self.queue {
+            let Ok(trim) = item.trim() else { continue };
+            for (point, ms) in [trim.start_ms, trim.end_ms].into_iter().enumerate() {
+                if point == 1 && Some(item.id) != self.selected {
+                    continue;
+                }
+                let preview = &mut item.previews[point];
+                if preview.requested == Some(ms) {
+                    continue;
+                }
+                preview.requested = Some(ms);
+                preview.texture = None;
+                let path = item.path.clone();
+                let id = item.id;
+                let ctx = ctx.clone();
+                let (tx, rx) = mpsc::channel();
+                self.preview_rx = Some(rx);
+                thread::spawn(move || {
+                    let pixels = crate::ffmpeg::preview(&tool, &path, ms, point == 1);
+                    let _ = tx.send(PreviewResult {
+                        id,
+                        ms,
+                        point,
+                        pixels,
+                    });
+                    ctx.request_repaint();
+                });
+                return;
             }
         }
     }
@@ -375,6 +515,13 @@ impl RustEncoderApp {
                 speed,
                 eta_secs,
             } => {
+                if let Some(item) = self
+                    .queue
+                    .iter_mut()
+                    .find(|item| matches!(item.status, FileStatus::Encoding))
+                {
+                    item.fraction = overall_fraction;
+                }
                 self.progress.fraction = overall_fraction;
                 self.progress.pass_index = pass_index;
                 self.progress.total_passes = total_passes;
@@ -392,6 +539,7 @@ impl RustEncoderApp {
             } => {
                 let size_label = format_bytes_mb(output_size_bytes);
                 if let Some(item) = self.queue.get_mut(queue_index) {
+                    item.fraction = 1.0;
                     item.status = FileStatus::Done {
                         size_label: size_label.clone(),
                     };
@@ -417,19 +565,19 @@ impl RustEncoderApp {
                 self.progress.eta_secs = None;
                 if cancelled {
                     for item in &mut self.queue {
-                        if matches!(item.status, FileStatus::Encoding) {
+                        if matches!(item.status, FileStatus::Encoding | FileStatus::Queued) {
                             item.status = FileStatus::Cancelled;
                         }
                     }
-                    self.progress.status_summary =
-                        Some(format!("Cancelled ({completed} completed, {failed} failed)."));
+                    self.progress.status_summary = Some(format!(
+                        "Cancelled ({completed} completed, {failed} failed)."
+                    ));
                     self.progress.summary_color = Some(WARNING);
                     self.push_stderr_line("--- Encoding cancelled by user ---".to_string());
                 } else {
                     self.progress.status_summary =
                         Some(format!("Done: {completed} completed, {failed} failed."));
-                    self.progress.summary_color =
-                        Some(if failed == 0 { SUCCESS } else { WARNING });
+                    self.progress.summary_color = Some(if failed == 0 { SUCCESS } else { WARNING });
                 }
                 return true;
             }
@@ -459,23 +607,14 @@ impl RustEncoderApp {
             return;
         }
 
-        let jobs: Vec<EncodeJob> = self
-            .queue
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, item)| match (&item.status, &item.metadata) {
-                (
-                    FileStatus::Ready | FileStatus::Done { .. } | FileStatus::Cancelled,
-                    Some(meta),
-                ) => Some(EncodeJob {
-                    queue_index: idx,
-                    input_path: item.path.clone(),
-                    metadata: meta.clone(),
-                }),
-                _ => None,
-            })
-            .collect();
-
+        let Ok(jobs) = batch_jobs(&self.queue) else {
+            return;
+        };
+        for job in &jobs {
+            let item = &mut self.queue[job.queue_index];
+            item.status = FileStatus::Queued;
+            item.fraction = 0.0;
+        }
         if jobs.is_empty() {
             return;
         }
@@ -507,7 +646,7 @@ impl RustEncoderApp {
     fn render_header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Rust Encoder")
+                RichText::new("Pakat")
                     .size(22.0)
                     .strong()
                     .color(Color32::WHITE),
@@ -663,12 +802,15 @@ impl RustEncoderApp {
                 );
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if ui
-                        .add_enabled(!encoding && !self.queue.is_empty(), egui::Button::new("Clear"))
+                        .add_enabled(
+                            !encoding && !self.queue.is_empty(),
+                            egui::Button::new("Clear"),
+                        )
                         .clicked()
                     {
                         self.queue.clear();
-                        self.progress.status_summary = None;
-                        self.progress.summary_color = None;
+                        self.selected = None;
+                        self.progress = LiveProgress::default();
                     }
                     if ui
                         .add_enabled(!encoding, egui::Button::new("+ Add Videos..."))
@@ -676,7 +818,9 @@ impl RustEncoderApp {
                         && let Some(files) = rfd::FileDialog::new()
                             .add_filter(
                                 "Video files",
-                                &["mp4", "mkv", "mov", "avi", "webm", "m4v", "wmv", "flv", "ts"],
+                                &[
+                                    "mp4", "mkv", "mov", "avi", "webm", "m4v", "wmv", "flv", "ts",
+                                ],
                             )
                             .pick_files()
                     {
@@ -710,154 +854,114 @@ impl RustEncoderApp {
                         });
                     });
             } else {
-                let mut remove_idx: Option<usize> = None;
-                let max_h = (ui.available_height() * 0.42).clamp(110.0, 260.0);
+                let mut action = None;
                 egui::ScrollArea::vertical()
-                    .max_height(max_h)
+                    .max_height(240.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        for (idx, item) in self.queue.iter().enumerate() {
-                            if idx > 0 {
-                                ui.add_space(4.0);
+                        for idx in 0..self.queue.len() {
+                            if let Some(edit) = self.render_row(ui, idx, encoding) {
+                                action = Some(edit);
                             }
-                            if self.render_queue_row(ui, item, encoding) {
-                                remove_idx = Some(idx);
-                            }
+                            ui.add_space(4.0);
                         }
                     });
-                if let Some(idx) = remove_idx {
-                    self.queue.remove(idx);
+                if let Some(edit) = action {
+                    edit.apply(&mut self.queue, &mut self.selected);
+                    self.progress = LiveProgress::default();
+                }
+                if let Some(item) = self
+                    .queue
+                    .iter_mut()
+                    .find(|i| Some(i.id) == self.selected && i.metadata.is_some())
+                {
+                    render_trim(ui, item, encoding, &mut self.progress);
                 }
             }
         });
     }
 
-    fn render_queue_row(&self, ui: &mut egui::Ui, item: &QueueItem, encoding: bool) -> bool {
-        let mut clicked_remove = false;
-
-        Frame::new()
+    fn render_row(&mut self, ui: &mut egui::Ui, idx: usize, encoding: bool) -> Option<QueueEdit> {
+        let item = &self.queue[idx];
+        let mut action = None;
+        let count = self.queue.len();
+        let selected = self.selected == Some(item.id);
+        let frame = Frame::new()
             .fill(Color32::from_rgb(22, 25, 31))
-            .stroke(Stroke::new(1.0, CARD_BORDER))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(10, 7))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(&item.file_name).strong().color(Color32::WHITE));
-                        match (&item.metadata, &item.meta_summary) {
-                            (Some(meta), Some(summary)) => {
-                                ui.label(RichText::new(summary).size(11.8).color(MUTED));
-
-                                if !self.settings.encoder.is_rewrap() {
-                                    let audio_kbps = self
-                                        .settings
-                                        .audio_mode
-                                        .effective_kbps(meta.has_audio, meta.audio_bitrate_kbps);
-                                    match calculate_bitrate(
-                                        self.settings.target_mb,
-                                        meta.duration_secs,
-                                        audio_kbps,
-                                    ) {
-                                        Ok(plan) => {
-                                            let color =
-                                                if plan.is_very_low { WARNING } else { ACCENT };
-                                            let suffix = if plan.is_very_low {
-                                                " (very low bitrate!)"
-                                            } else {
-                                                ""
-                                            };
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "Target: {:.1} MB -> {} kbps video + {:.0} kbps audio (total {:.0} kbps, 5% overhead){suffix}",
-                                                    plan.target_mb,
-                                                    plan.video_kbps_rounded,
-                                                    plan.audio_kbps,
-                                                    plan.total_kbps,
-                                                ))
-                                                .size(11.3)
-                                                .color(color),
-                                            );
-                                        }
-                                        Err(err) => {
-                                            ui.label(
-                                                RichText::new(err.to_string())
-                                                    .size(11.3)
-                                                    .color(DANGER),
-                                            );
-                                        }
-                                    }
-                                }
+            .stroke(Stroke::new(
+                1.0,
+                if selected { ACCENT } else { CARD_BORDER },
+            ))
+            .corner_radius(6)
+            .inner_margin(8);
+        let row = frame.show(ui, |ui| {
+            ui.horizontal(|ui| {
+                item.previews[0].show(ui);
+                ui.vertical(|ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let width = (ui.available_width() - 230.0).max(80.0);
+                        ui.allocate_ui(Vec2::new(width, 18.0), |ui| {
+                            if ui
+                                .add(egui::Button::selectable(selected, &item.file_name).truncate())
+                                .on_hover_text(item.path.display().to_string())
+                                .clicked()
+                            {
+                                self.selected = Some(item.id);
                             }
-                            _ => match &item.status {
-                                FileStatus::WaitingForEncoder => {
-                                    ui.label(
-                                        RichText::new("Waiting for encoder preparation...")
-                                            .size(11.8)
-                                            .color(MUTED),
-                                    );
-                                }
-                                FileStatus::Probing => {
-                                    ui.label(
-                                        RichText::new("Reading metadata with ffprobe...")
-                                            .size(11.8)
-                                            .color(MUTED),
-                                    );
-                                }
-                                FileStatus::Failed(err) => {
-                                    ui.label(RichText::new(err).size(11.5).color(DANGER));
-                                }
-                                _ => {}
-                            },
-                        }
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add_enabled(!encoding, egui::Button::new("Remove").small())
+                                .clicked()
+                            {
+                                action = Some(QueueEdit::Remove(idx));
+                            }
+                            if ui
+                                .add_enabled(
+                                    !encoding && idx + 1 < count,
+                                    egui::Button::new("Down").small(),
+                                )
+                                .clicked()
+                            {
+                                action = Some(QueueEdit::Move(idx, idx + 1));
+                            }
+                            if ui
+                                .add_enabled(!encoding && idx > 0, egui::Button::new("Up").small())
+                                .clicked()
+                            {
+                                action = Some(QueueEdit::Move(idx, idx - 1));
+                            }
+                            let (label, color) = match &item.status {
+                                FileStatus::WaitingForEncoder => ("Preparing", MUTED),
+                                FileStatus::Probing => ("Probing", MUTED),
+                                FileStatus::Queued => ("Queued", ACCENT),
+                                FileStatus::Encoding => ("Encoding", WARNING),
+                                FileStatus::Done { .. } => ("Done", SUCCESS),
+                                FileStatus::Failed(_) => ("Failed", DANGER),
+                                FileStatus::Cancelled => ("Cancelled", WARNING),
+                            };
+                            ui.colored_label(color, label);
+                        });
                     });
-
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add_enabled(!encoding, egui::Button::new("x").small())
-                            .on_hover_text("Remove from queue")
-                            .clicked()
-                        {
-                            clicked_remove = true;
-                        }
-                        match &item.status {
-                            FileStatus::WaitingForEncoder => {
-                                ui.label(
-                                    RichText::new("Preparing...")
-                                        .color(MUTED)
-                                        .size(12.0)
-                                        .strong(),
-                                );
-                            }
-                            FileStatus::Probing => {
-                                ui.label(RichText::new("Probing...").color(MUTED).size(12.0).strong());
-                            }
-                            FileStatus::Ready => {
-                                ui.label(RichText::new("Ready").color(ACCENT).size(12.0).strong());
-                            }
-                            FileStatus::Encoding => {
-                                ui.label(RichText::new("Encoding...").color(WARNING).size(12.0).strong());
-                            }
-                            FileStatus::Done { size_label } => {
-                                ui.label(
-                                    RichText::new(format!("Done ({size_label})"))
-                                        .color(SUCCESS)
-                                        .size(12.0)
-                                        .strong(),
-                                );
-                            }
-                            FileStatus::Failed(_) => {
-                                ui.label(RichText::new("Error").color(DANGER).size(12.0).strong());
-                            }
-                            FileStatus::Cancelled => {
-                                ui.label(RichText::new("Cancelled").color(WARNING).size(12.0).strong());
-                            }
-                        }
-                    });
+                    render_details(ui, item, &self.settings);
+                    ui.add(
+                        egui::ProgressBar::new(item.fraction)
+                            .show_percentage()
+                            .desired_height(12.0),
+                    );
                 });
             });
-
-        clicked_remove
+        });
+        // Observe clicks without putting an interactive layer over the row buttons.
+        if action.is_none()
+            && row.response.contains_pointer()
+            && ui.input(|i| i.pointer.primary_clicked())
+        {
+            self.selected = Some(item.id);
+            ui.ctx().request_repaint();
+        }
+        action
     }
 
     fn render_settings(&mut self, ui: &mut egui::Ui) {
@@ -867,7 +971,11 @@ impl RustEncoderApp {
 
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("Compression Settings").strong().size(14.5));
+            ui.label(
+                RichText::new("Shared compression settings")
+                    .strong()
+                    .size(14.5),
+            );
             ui.add_space(8.0);
 
             egui::Grid::new("settings_grid")
@@ -901,9 +1009,7 @@ impl RustEncoderApp {
                             }
                             if !valid_target {
                                 ui.label(
-                                    RichText::new("Enter a value > 0")
-                                        .size(11.5)
-                                        .color(DANGER),
+                                    RichText::new("Enter a value > 0").size(11.5).color(DANGER),
                                 );
                             }
                         });
@@ -955,7 +1061,7 @@ impl RustEncoderApp {
                         ui.label("Mode:");
                         ui.label(
                             RichText::new(
-                                "Stream copy (-c copy) -- no re-encoding, instant lossless rewrap",
+                                "Lossless stream copy can only cut cleanly on keyframes.",
                             )
                             .size(12.0)
                             .color(MUTED),
@@ -1034,19 +1140,15 @@ impl RustEncoderApp {
         let ready_count = self
             .queue
             .iter()
-            .filter(|i| {
-                matches!(
-                    (&i.status, &i.metadata),
-                    (
-                        FileStatus::Ready | FileStatus::Done { .. } | FileStatus::Cancelled,
-                        Some(_)
-                    )
-                )
-            })
+            .filter(|item| item.metadata.is_some())
             .count();
-
+        let ready = self.queue.iter().all(|item| match item.status {
+            FileStatus::WaitingForEncoder | FileStatus::Probing => false,
+            _ => item.metadata.is_none() || item.trim().is_ok(),
+        });
         let can_start = !encoding
             && self.tools.all_present()
+            && ready
             && ready_count > 0
             && self.has_valid_target_size();
 
@@ -1180,7 +1282,11 @@ impl RustEncoderApp {
 
                 if !self.commands_log.is_empty() {
                     ui.add_space(4.0);
-                    ui.label(RichText::new("Generated command(s):").size(11.5).color(MUTED));
+                    ui.label(
+                        RichText::new("Generated command(s):")
+                            .size(11.5)
+                            .color(MUTED),
+                    );
                     Frame::new()
                         .fill(Color32::from_rgb(16, 18, 22))
                         .stroke(Stroke::new(1.0, CARD_BORDER))
@@ -1240,7 +1346,7 @@ impl RustEncoderApp {
         }
 
         let mut open = self.show_about;
-        egui::Window::new("About Rust Encoder")
+        egui::Window::new("About Pakat")
             .open(&mut open)
             .resizable(true)
             .collapsible(false)
@@ -1249,7 +1355,7 @@ impl RustEncoderApp {
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new(format!(
-                        "Rust Encoder v{}",
+                        "Pakat v{}",
                         env!("CARGO_PKG_VERSION")
                     ))
                     .size(16.0)
@@ -1402,7 +1508,11 @@ impl RustEncoderApp {
                 egui::Order::Foreground,
                 egui::Id::unique("drop_overlay"),
             ));
-            painter.rect_filled(screen_rect, 0.0, Color32::from_rgba_unmultiplied(18, 28, 44, 195));
+            painter.rect_filled(
+                screen_rect,
+                0.0,
+                Color32::from_rgba_unmultiplied(18, 28, 44, 195),
+            );
             painter.rect_stroke(
                 screen_rect.shrink(16.0),
                 CornerRadius::same(12),
@@ -1420,11 +1530,12 @@ impl RustEncoderApp {
     }
 }
 
-impl eframe::App for RustEncoderApp {
+impl eframe::App for PakatApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_tools_check(&ctx);
         self.poll_probe_results();
+        self.poll_previews(&ctx);
         self.poll_encode_events();
 
         if self.is_encoding() {
@@ -1458,6 +1569,114 @@ impl eframe::App for RustEncoderApp {
     }
 }
 
+fn render_details(ui: &mut egui::Ui, item: &QueueItem, settings: &EncodeSettings) {
+    if let Some(summary) = &item.meta_summary {
+        ui.label(RichText::new(summary).size(11.8).color(MUTED));
+    }
+    if let FileStatus::Failed(err) = &item.status {
+        ui.add(egui::Label::new(RichText::new(err).small().color(DANGER)).truncate())
+            .on_hover_text(err);
+    }
+    if let Some(meta) = &item.metadata {
+        match item.trim() {
+            Err(err) => {
+                ui.colored_label(DANGER, err.to_string());
+            }
+            Ok(trim) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.small(format!("{:.3} s", trim.seconds()));
+                    if let FileStatus::Done { size_label } = &item.status {
+                        ui.colored_label(SUCCESS, size_label);
+                    }
+                    if !settings.encoder.is_rewrap() {
+                        let audio = settings
+                            .audio_mode
+                            .effective_kbps(meta.has_audio, meta.audio_bitrate_kbps);
+                        match calculate_bitrate(settings.target_mb, trim.seconds(), audio) {
+                            Ok(plan) => {
+                                let (color, note) = if plan.is_very_low {
+                                    (WARNING, " (very low)")
+                                } else {
+                                    (ACCENT, "")
+                                };
+                                ui.colored_label(
+                                    color,
+                                    format!(
+                                        "{} kbps video{note} + {audio:.0} kbps audio",
+                                        plan.video_kbps_rounded
+                                    ),
+                                );
+                            }
+                            Err(err) => {
+                                ui.colored_label(DANGER, err.to_string());
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+fn render_trim(
+    ui: &mut egui::Ui,
+    item: &mut QueueItem,
+    encoding: bool,
+    progress: &mut LiveProgress,
+) {
+    let ctx = ui.ctx().clone();
+    ui.push_id(item.id, |ui| {
+        ui.separator();
+        ui.add(
+            egui::Label::new(RichText::new(format!("Trim  |  {}", item.file_name)).strong())
+                .truncate(),
+        );
+        ui.add_enabled_ui(!encoding, |ui| {
+            let mut changed = false;
+            ui.horizontal_wrapped(|ui| {
+                for (index, (label, value)) in [("Start", &mut item.start), ("End", &mut item.end)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    item.previews[index].show(ui);
+                    ui.vertical(|ui| {
+                        ui.set_width(120.0);
+                        ui.small(label);
+                        changed |= ui
+                            .add(
+                                egui::TextEdit::singleline(value)
+                                    .desired_width(114.0)
+                                    .font(egui::TextStyle::Monospace),
+                            )
+                            .changed();
+                        ui.small("HH:MM:SS.mmm");
+                    });
+                }
+                if ui.button("Reset trim").clicked() {
+                    item.reset_trim();
+                    changed = true;
+                }
+            });
+            if changed {
+                let after = item.trim().ok();
+                if item.previews[0].requested != after.map(|t| t.start_ms) {
+                    item.previews[0] = Preview::default();
+                }
+                if item.previews[1].requested != after.map(|t| t.end_ms) {
+                    item.previews[1] = Preview::default();
+                }
+                item.status = FileStatus::Queued;
+                item.fraction = 0.0;
+                *progress = LiveProgress::default();
+                ctx.request_repaint();
+            }
+            if let Err(err) = item.trim() {
+                ui.colored_label(DANGER, err.to_string());
+            }
+        });
+    });
+}
+
 fn card_frame() -> Frame {
     Frame::new()
         .fill(CARD_BG)
@@ -1473,4 +1692,48 @@ fn configure_visuals(ctx: &egui::Context) {
     visuals.selection.bg_fill = ACCENT;
     visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
     ctx.set_visuals(visuals);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reorder_keeps_selection_and_trim_with_the_file() {
+        let mut queue: Vec<_> = (0..2)
+            .map(|id| QueueItem {
+                id,
+                path: PathBuf::from(format!("{id}.mp4")),
+                file_name: format!("{id}.mp4"),
+                status: FileStatus::Queued,
+                metadata: Some(
+                    crate::ffmpeg::parse_ffprobe_json(
+                        r#"{"streams":[{"codec_type":"video","duration":"5"}]}"#,
+                        0,
+                    )
+                    .unwrap(),
+                ),
+                meta_summary: None,
+                start: timestamp(id * 1000),
+                end: timestamp(5000),
+                previews: Default::default(),
+                fraction: 0.0,
+            })
+            .collect();
+        let mut selected = Some(1);
+        QueueEdit::Move(1, 0).apply(&mut queue, &mut selected);
+        assert_eq!(selected, Some(queue[0].id));
+        let jobs = batch_jobs(&queue).unwrap();
+        assert_eq!(jobs[0].input_path, PathBuf::from("1.mp4"));
+        assert_eq!(jobs[0].trim.seconds(), 4.0);
+        assert_eq!(jobs[1].trim.seconds(), 5.0);
+        queue[0].end = timestamp(0);
+        assert!(batch_jobs(&queue).is_err());
+        queue[0].reset_trim();
+        assert_eq!(batch_jobs(&queue).unwrap()[0].trim.seconds(), 5.0);
+        QueueEdit::Remove(0).apply(&mut queue, &mut selected);
+        assert_eq!(selected, Some(0));
+        QueueEdit::Remove(0).apply(&mut queue, &mut selected);
+        assert_eq!(selected, None);
+    }
 }
