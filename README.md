@@ -2,7 +2,7 @@
 
 A desktop video compressor for Windows. Choose a target file size or percentage, preview and trim your videos, then compress the queue. Pakat ships as an installer with FFmpeg included.
 
-> Screenshot coming soon.
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/49804456-07f1-4517-b48a-35d6d8679fef" />
 
 <!-- Add your screenshot at assets/pakat-screenshot.png, then replace the line above with:
 ![Pakat showing the video queue, preview and compression settings](assets/pakat-screenshot.png)
