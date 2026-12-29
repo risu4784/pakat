@@ -24,6 +24,13 @@ const POLL_TIMEOUT: Duration = Duration::from_millis(60);
 
 /// Configures a `Command` so it does not spawn a console window on Windows.
 pub(crate) fn prepare_command(program: &Path) -> Command {
+    #[cfg(feature = "bundled-ffmpeg")]
+    if let Err(error) = crate::security::reject_links(program) {
+        // Return a command that cannot execute instead of falling back to PATH.
+        let mut denied = Command::new("");
+        denied.env("PAKAT_REJECTED_TOOL", error.to_string());
+        return denied;
+    }
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
@@ -118,15 +125,17 @@ pub enum Encoder {
     H264Nvenc,
     H265X265,
     H265Nvenc,
+    Av1Nvenc,
     Rewrap,
 }
 
 impl Encoder {
-    pub const ALL: [Encoder; 5] = [
+    pub const ALL: [Encoder; 6] = [
         Encoder::H264X264,
         Encoder::H264Nvenc,
         Encoder::H265X265,
         Encoder::H265Nvenc,
+        Encoder::Av1Nvenc,
         Encoder::Rewrap,
     ];
 
@@ -136,6 +145,7 @@ impl Encoder {
             Encoder::H264Nvenc => "H.264 (NVIDIA NVENC)",
             Encoder::H265X265 => "H.265 (CPU x265)",
             Encoder::H265Nvenc => "H.265 (NVIDIA NVENC)",
+            Encoder::Av1Nvenc => "AV1 (NVIDIA NVENC)",
             Encoder::Rewrap => "Rewrap (Lossless copy)",
         }
     }
@@ -146,6 +156,7 @@ impl Encoder {
             Encoder::H264Nvenc => "h264_nvenc",
             Encoder::H265X265 => "libx265",
             Encoder::H265Nvenc => "hevc_nvenc",
+            Encoder::Av1Nvenc => "av1_nvenc",
             Encoder::Rewrap => "copy",
         }
     }
@@ -155,7 +166,10 @@ impl Encoder {
     }
 
     pub fn is_nvenc(self) -> bool {
-        matches!(self, Encoder::H264Nvenc | Encoder::H265Nvenc)
+        matches!(
+            self,
+            Encoder::H264Nvenc | Encoder::H265Nvenc | Encoder::Av1Nvenc
+        )
     }
 
     pub fn is_rewrap(self) -> bool {
@@ -251,7 +265,7 @@ impl Resolution {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EncodeSettings {
     pub encoder: Encoder,
     pub method: Method,
@@ -261,10 +275,254 @@ pub struct EncodeSettings {
     pub audio_mode: AudioMode,
     pub resolution: Resolution,
     pub output_dir: Option<PathBuf>,
+    pub overwrite_original: bool,
+    pub frame_rate: FrameRate,
+    pub preset: Preset,
+    pub sample_target_mb: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FrameRate {
+    #[default]
+    Original,
+    Fps60,
+    Fps30,
+}
+
+impl FrameRate {
+    pub const ALL: [Self; 3] = [Self::Original, Self::Fps60, Self::Fps30];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::Fps60 => "60",
+            Self::Fps30 => "30",
+        }
+    }
+    pub fn fps(self, source: Option<f64>) -> f64 {
+        match self {
+            Self::Original => source.unwrap_or(30.0),
+            Self::Fps60 => 60.0,
+            Self::Fps30 => 30.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Preset {
+    HighQuality,
+    Balanced,
+    SmallFile,
+    #[default]
+    Custom,
+}
+
+impl Preset {
+    pub const ALL: [Self; 4] = [
+        Self::HighQuality,
+        Self::Balanced,
+        Self::SmallFile,
+        Self::Custom,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::HighQuality => "High Quality",
+            Self::Balanced => "Balanced",
+            Self::SmallFile => "Small File",
+            Self::Custom => "Custom",
+        }
+    }
 }
 
 impl EncodeSettings {
+    pub fn for_sample(
+        &self,
+        meta: &VideoMetadata,
+        full: Trim,
+        sample: Trim,
+        directory: PathBuf,
+    ) -> Result<Self> {
+        full.validate(meta.duration_secs)?;
+        sample.validate(meta.duration_secs)?;
+        anyhow::ensure!(
+            sample.start_ms >= full.start_ms && sample.end_ms <= full.end_ms,
+            "Sample must be inside the kept range"
+        );
+        let mut settings = self.clone();
+        if !settings.encoder.is_rewrap() {
+            self.bitrate(meta, full)?;
+            settings.sample_target_mb =
+                Some(self.target_mb(meta, full)? * sample.seconds() / full.seconds());
+        }
+        settings.output_dir = Some(directory);
+        settings.overwrite_original = false;
+        Ok(settings)
+    }
+    pub fn apply_preset(&mut self, preset: Preset) {
+        self.preset = preset;
+        if preset == Preset::Custom {
+            return;
+        }
+        self.method = Method::Percentage;
+        self.two_pass = self.encoder.supports_two_pass();
+        (
+            self.percent,
+            self.audio_mode,
+            self.resolution,
+            self.frame_rate,
+        ) = match preset {
+            Preset::HighQuality => (
+                75,
+                AudioMode::Kbps160,
+                Resolution::Original,
+                FrameRate::Original,
+            ),
+            Preset::Balanced => (
+                50,
+                AudioMode::Kbps128,
+                Resolution::Original,
+                FrameRate::Original,
+            ),
+            Preset::SmallFile => (25, AudioMode::Kbps96, Resolution::P720, FrameRate::Fps30),
+            Preset::Custom => unreachable!(),
+        };
+    }
+
+    /// Heuristic only: motion and codec also affect acceptable quality.
+    pub fn low_quality_warning(&self, meta: &VideoMetadata, trim: Trim) -> Option<String> {
+        if self.encoder.is_rewrap() {
+            return None;
+        }
+        let rate = self.bitrate(meta, trim).ok()?;
+        let (mut w, mut h) = (meta.width? as f64, meta.height? as f64);
+        if let Some(target) = self.resolution.target_height()
+            && h > f64::from(target)
+        {
+            w *= f64::from(target) / h;
+            h = f64::from(target);
+        }
+        let fps = self.frame_rate.fps(meta.frame_rate);
+        let bpp = f64::from(rate.video_kbps_rounded) * 1000.0 / (w * h * fps);
+        let threshold = match self.encoder {
+            Encoder::H264X264 | Encoder::H264Nvenc => 0.05,
+            _ => 0.03,
+        };
+        (bpp < threshold).then(|| format!("Low bitrate for {w:.0}×{h:.0} at {fps:.2} fps. Quality may suffer; raise the target or lower resolution/frame rate."))
+    }
+    pub fn validate_container(&self, input: &Path, meta: &VideoMetadata) -> Result<()> {
+        if !self.overwrite_original {
+            return Ok(());
+        }
+        let ext = input
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let name = input.file_name().unwrap_or_default().to_string_lossy();
+        let codec = self.video_codec(meta);
+        // Restrict destructive exports to muxers we can recognize and verify.
+        // The AVI muxer can silently identify HEVC as raw video on readback.
+        let (format, supported) = match ext.as_str() {
+            "mp4" | "mov" => ("mov", true),
+            "m4v" => ("mov", !matches!(codec, "hevc" | "av1")),
+            "mkv" => ("matroska", true),
+            "ts" | "mts" | "m2ts" => ("mpegts", codec != "av1"),
+            "flv" => ("flv", true),
+            "avi" => ("avi", !matches!(codec, "hevc" | "av1")),
+            "wmv" | "asf" => ("asf", !matches!(codec, "hevc" | "av1")),
+            "webm" => ("webm", matches!(codec, "vp8" | "vp9" | "av1")),
+            _ => bail!("Unknown container for {name}. Turn off Overwrite original to save a copy."),
+        };
+        if !supported {
+            bail!(
+                "{} is incompatible with .{ext} for {name}. Choose another encoder or turn off Overwrite original.",
+                self.encoder.label()
+            );
+        }
+        if let Some(formats) = &meta.container
+            && !formats.split(',').any(|f| f == format)
+        {
+            bail!(
+                "The container of {name} does not match .{ext}. Turn off Overwrite original to save a copy."
+            );
+        }
+        if let Some(audio) = self.audio_codec(meta) {
+            let compatible = match ext.as_str() {
+                "webm" => matches!(audio, "opus" | "vorbis"),
+                "mp4" => matches!(
+                    audio,
+                    "aac"
+                        | "mp3"
+                        | "mp2"
+                        | "ac3"
+                        | "eac3"
+                        | "alac"
+                        | "opus"
+                        | "flac"
+                        | "dts"
+                        | "truehd"
+                ),
+                "m4v" => matches!(audio, "aac" | "alac" | "ac3" | "eac3"),
+                "flv" => matches!(
+                    audio,
+                    "aac"
+                        | "mp3"
+                        | "speex"
+                        | "nellymoser"
+                        | "adpcm_swf"
+                        | "pcm_s16le"
+                        | "pcm_u8"
+                        | "opus"
+                        | "flac"
+                ),
+                "ts" | "mts" | "m2ts" => matches!(
+                    audio,
+                    "aac"
+                        | "aac_latm"
+                        | "mp2"
+                        | "mp3"
+                        | "ac3"
+                        | "eac3"
+                        | "opus"
+                        | "dts"
+                        | "truehd"
+                        | "pcm_bluray"
+                ),
+                _ => true,
+            };
+            if !compatible {
+                bail!(
+                    "{audio} audio is incompatible with .{ext} for {name}. Change the audio settings or turn off Overwrite original."
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn video_codec<'a>(&self, meta: &'a VideoMetadata) -> &'a str {
+        match self.encoder {
+            Encoder::H264X264 | Encoder::H264Nvenc => "h264",
+            Encoder::H265X265 | Encoder::H265Nvenc => "hevc",
+            Encoder::Av1Nvenc => "av1",
+            Encoder::Rewrap => &meta.video_codec,
+        }
+    }
+
+    fn audio_codec<'a>(&self, meta: &'a VideoMetadata) -> Option<&'a str> {
+        if !meta.has_audio {
+            None
+        } else if self.encoder.is_rewrap() || self.audio_mode == AudioMode::Copy {
+            Some(meta.audio_codec.as_deref().unwrap_or("unknown"))
+        } else if self.audio_mode == AudioMode::Mute {
+            None
+        } else {
+            Some("aac")
+        }
+    }
+
     pub fn target_mb(&self, meta: &VideoMetadata, trim: Trim) -> Result<f64> {
+        if let Some(target) = self.sample_target_mb {
+            return Ok(target);
+        }
         match self.method {
             Method::Size => parse_target_mb(&self.size_mb),
             Method::Percentage => {
@@ -292,12 +550,17 @@ impl Default for EncodeSettings {
             audio_mode: AudioMode::Kbps128,
             resolution: Resolution::Original,
             output_dir: None,
+            overwrite_original: false,
+            frame_rate: FrameRate::Original,
+            preset: Preset::Custom,
+            sample_target_mb: None,
         }
     }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct ToolAvailability {
+    pub nvenc: Vec<Encoder>,
     pub checked: bool,
     pub ffmpeg_ok: bool,
     pub ffmpeg_path: Option<PathBuf>,
@@ -385,6 +648,7 @@ pub fn check_tools() -> ToolAvailability {
                     ffprobe_path: ffprobe_ok.then_some(paths.ffprobe),
                     ffprobe_version,
                     error,
+                    nvenc: Vec::new(),
                 }
             }
             Err(err) => ToolAvailability {
@@ -397,6 +661,7 @@ pub fn check_tools() -> ToolAvailability {
                 ffprobe_path: None,
                 ffprobe_version: None,
                 error: Some(err.to_string()),
+                nvenc: Vec::new(),
             },
         }
     }
@@ -416,6 +681,7 @@ pub fn check_tools() -> ToolAvailability {
             ffprobe_path: ffprobe_ok.then_some(ffprobe_bin),
             ffprobe_version,
             error: None,
+            nvenc: Vec::new(),
         }
     }
 }
@@ -424,11 +690,56 @@ pub fn check_tools() -> ToolAvailability {
 pub fn spawn_check_tools(repaint: Arc<dyn Fn() + Send + Sync>) -> mpsc::Receiver<ToolAvailability> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let result = check_tools();
+        let mut result = check_tools();
+        if let Some(tool) = &result.ffmpeg_path {
+            result.nvenc = [Encoder::H264Nvenc, Encoder::H265Nvenc, Encoder::Av1Nvenc]
+                .into_iter()
+                .filter(|encoder| encoder_available(tool, *encoder))
+                .collect();
+        }
         let _ = tx.send(result);
         repaint();
     });
     rx
+}
+
+/// Test a real frame, not just whether the FFmpeg build lists an encoder.
+pub fn encoder_available(tool: &Path, encoder: Encoder) -> bool {
+    let Ok(child) = prepare_command(tool)
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            "color=size=128x128:rate=1",
+            "-frames:v",
+            "1",
+            "-c:v",
+            encoder.codec_arg(),
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let mut child = ChildGuard::new(child);
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_secs(5) {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Err(_) => return false,
+            _ => thread::sleep(Duration::from_millis(30)),
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone)]
@@ -438,6 +749,9 @@ pub struct VideoMetadata {
     pub height: Option<u32>,
     pub video_codec: String,
     pub file_size_bytes: u64,
+    pub modified: Option<SystemTime>,
+    pub container: Option<String>,
+    pub frame_rate: Option<f64>,
     pub audio_codec: Option<String>,
     pub audio_bitrate_kbps: Option<f64>,
     pub has_audio: bool,
@@ -474,6 +788,7 @@ struct FfprobeOutput {
 #[derive(Debug, Deserialize)]
 struct FfprobeStream {
     codec_type: Option<String>,
+    avg_frame_rate: Option<String>,
     codec_name: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
@@ -484,6 +799,7 @@ struct FfprobeStream {
 
 #[derive(Debug, Deserialize)]
 struct FfprobeFormat {
+    format_name: Option<String>,
     duration: Option<String>,
     size: Option<String>,
 }
@@ -562,12 +878,20 @@ pub fn parse_ffprobe_json(json: &str, fallback_file_size: u64) -> Result<VideoMe
             })
     });
 
+    let frame_rate = video_stream.avg_frame_rate.as_deref().and_then(|rate| {
+        let (num, den) = rate.split_once('/')?;
+        let fps = num.parse::<f64>().ok()? / den.parse::<f64>().ok()?;
+        (fps.is_finite() && fps > 0.0).then_some(fps)
+    });
     Ok(VideoMetadata {
+        frame_rate,
+        container: parsed.format.and_then(|format| format.format_name),
         duration_secs,
         width: video_stream.width,
         height: video_stream.height,
         video_codec,
         file_size_bytes,
+        modified: None,
         audio_codec: audio_stream.and_then(|s| s.codec_name.clone()),
         audio_bitrate_kbps,
         has_audio: audio_stream.is_some(),
@@ -576,28 +900,33 @@ pub fn parse_ffprobe_json(json: &str, fallback_file_size: u64) -> Result<VideoMe
 
 /// Runs `ffprobe` (at the resolved `ffprobe_path`) on a video file and extracts its metadata.
 pub fn probe_video(path: &Path, ffprobe_path: &Path) -> Result<VideoMetadata> {
+    probe(path, ffprobe_path, false)
+}
+
+fn probe(path: &Path, ffprobe_path: &Path, verify: bool) -> Result<VideoMetadata> {
     if !path.exists() {
         bail!("File does not exist: {}", path.display());
     }
 
-    let fallback_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let file = std::fs::metadata(path)?;
 
     let output = prepare_command(ffprobe_path)
         .args([
             "-v",
-            "quiet",
+            "error",
             "-print_format",
             "json",
             "-show_format",
             "-show_streams",
         ])
+        .args(["-protocol_whitelist", "file,pipe", "-i"])
         .arg(path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
         .with_context(|| format!("Failed to execute ffprobe ('{}')", ffprobe_path.display()))?;
 
-    if !output.status.success() {
+    if !output.status.success() || (verify && !output.stderr.is_empty()) {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let msg = stderr.trim();
         if msg.is_empty() {
@@ -611,29 +940,124 @@ pub fn probe_video(path: &Path, ffprobe_path: &Path) -> Result<VideoMetadata> {
     }
 
     let json = String::from_utf8_lossy(&output.stdout);
-    parse_ffprobe_json(&json, fallback_size)
+    let mut meta = parse_ffprobe_json(&json, file.len())?;
+    meta.modified = file.modified().ok();
+    Ok(meta)
 }
 
 pub const PREVIEW_SIZE: [usize; 2] = [320, 180];
 
-pub fn preview_filter() -> String {
-    let [w, h] = PREVIEW_SIZE;
+/// Read actual presentation timestamps, with cancellation and a bounded index.
+pub fn frame_timestamps(tool: &Path, input: &Path, cancel: &AtomicBool) -> Result<Vec<u64>> {
+    let mut child = ChildGuard::new(
+        prepare_command(tool)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_frames",
+                "-show_entries",
+                "frame=best_effort_timestamp_time:format=start_time",
+                "-of",
+                "default=noprint_wrappers=1",
+            ])
+            .args(["-protocol_whitelist", "file,pipe", "-i"])
+            .arg(input)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let stdout = child.take_stdout().context("Missing frame timestamps")?;
+    let (tx, rx) = mpsc::sync_channel(64);
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let started = std::time::Instant::now();
+    let result = (|| -> Result<Vec<u64>> {
+        let mut times = Vec::new();
+        let mut start = 0.0;
+        loop {
+            anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Frame indexing cancelled");
+            anyhow::ensure!(
+                started.elapsed() < Duration::from_secs(60),
+                "Frame indexing timed out"
+            );
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(line) => {
+                    let line = line?;
+                    if let Some(value) = line.strip_prefix("best_effort_timestamp_time=") {
+                        if let Ok(time) = value.parse::<f64>()
+                            && time.is_finite()
+                        {
+                            anyhow::ensure!(
+                                times.len() < 2_000_000,
+                                "Video exceeds frame stepping index limit"
+                            );
+                            times.push(time);
+                        }
+                    } else if let Some(value) = line.strip_prefix("start_time=") {
+                        start = value
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(0.0);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        anyhow::ensure!(child.wait()?.success(), "ffprobe could not index the video");
+        anyhow::ensure!(!times.is_empty(), "No frame timestamps available");
+        let mut times: Vec<u64> = times
+            .into_iter()
+            .map(|t| ((t - start).max(0.0) * 1000.0).floor() as u64)
+            .collect();
+        times.sort_unstable();
+        times.dedup();
+        Ok(times)
+    })();
+    if result.is_err() {
+        child.kill();
+    }
+    drop(rx);
+    let _ = reader.join();
+    result
+}
+
+pub fn preview_filter_sized([w, h]: [usize; 2]) -> String {
     format!("scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2")
 }
 
 /// Reverse the final second of scaled frames for the exclusive end point.
 pub fn preview(tool: &Path, input: &Path, ms: u64, end: bool) -> Option<Vec<u8>> {
-    let [w, h] = PREVIEW_SIZE;
+    preview_sized(tool, input, ms, end, PREVIEW_SIZE)
+}
+
+pub fn preview_sized(
+    tool: &Path,
+    input: &Path,
+    ms: u64,
+    end: bool,
+    size: [usize; 2],
+) -> Option<Vec<u8>> {
+    let [w, h] = size;
     let mut cmd = prepare_command(tool);
     let seek = if end { ms.saturating_sub(1000) } else { ms };
     cmd.args(["-nostdin", "-v", "error", "-ss", &timestamp(seek)]);
-    let mut filter = preview_filter();
+    let mut filter = preview_filter_sized(size);
     if end {
         cmd.args(["-t", &timestamp(ms - seek)]);
         filter.push_str(",reverse");
     }
     let output = cmd
-        .arg("-i")
+        .args(["-protocol_whitelist", "file,pipe", "-i"])
         .arg(input)
         .args([
             "-an",
@@ -714,7 +1138,6 @@ pub struct PassSpec {
 #[derive(Debug, Clone)]
 pub struct EncodePlan {
     pub passes: Vec<PassSpec>,
-    pub output_path: PathBuf,
     pub video_kbps: Option<u32>,
     pub cleanup_files: Vec<PathBuf>,
 }
@@ -732,6 +1155,8 @@ fn push_base_args(args: &mut Vec<String>, input_str: &str, scale_filter: Option<
         "-nostats".to_string(),
         "-ss".to_string(),
         timestamp(trim.start_ms),
+        "-protocol_whitelist".to_string(),
+        "file,pipe".to_string(),
         "-i".to_string(),
         input_str.to_string(),
         "-t".to_string(),
@@ -809,17 +1234,17 @@ fn to_absolute(path: &Path) -> PathBuf {
 }
 
 /// Builds the complete ffmpeg command plan (1-pass or 2-pass) for a video.
-pub fn build_encode_plan(
+fn build_encode_plan(
     input: &Path,
+    output: &Path,
     meta: &VideoMetadata,
     settings: &EncodeSettings,
     trim: Trim,
 ) -> Result<EncodePlan> {
     trim.validate(meta.duration_secs)?;
     let abs_input = to_absolute(input);
-    let output_path =
-        build_output_path(&abs_input, settings.output_dir.as_deref(), settings.encoder);
-    let abs_output = to_absolute(&output_path);
+    settings.validate_container(input, meta)?;
+    let abs_output = to_absolute(output);
 
     if paths_match(&abs_input, &abs_output) {
         bail!(
@@ -828,12 +1253,15 @@ pub fn build_encode_plan(
         );
     }
 
-    let input_str = abs_input.to_string_lossy().into_owned();
-    let output_str = abs_output.to_string_lossy().into_owned();
+    let input_str = abs_input.to_str().context("Invalid input path")?;
+    let output_str = abs_output
+        .to_str()
+        .context("Invalid output path")?
+        .to_owned();
 
     if settings.encoder.is_rewrap() {
         let mut args = Vec::with_capacity(14);
-        push_base_args(&mut args, &input_str, None, trim);
+        push_base_args(&mut args, input_str, None, trim);
         args.push("-c".to_string());
         args.push("copy".to_string());
         append_faststart_if_mp4(&mut args, &abs_output);
@@ -846,7 +1274,6 @@ pub fn build_encode_plan(
                 args,
                 work_dir: None,
             }],
-            output_path: abs_output,
             video_kbps: None,
             cleanup_files: Vec::new(),
         });
@@ -855,7 +1282,14 @@ pub fn build_encode_plan(
     let bitrate_plan = settings.bitrate(meta, trim)?;
     let video_kbps = bitrate_plan.video_kbps_rounded;
     let video_rate = format!("{video_kbps}k");
-    let scale_filter = settings.resolution.scale_filter(meta.height);
+    let mut filters = Vec::new();
+    if let Some(scale) = settings.resolution.scale_filter(meta.height) {
+        filters.push(scale);
+    }
+    if settings.frame_rate != FrameRate::Original {
+        filters.push(format!("fps={}", settings.frame_rate.label()));
+    }
+    let scale_filter = (!filters.is_empty()).then(|| filters.join(","));
     let use_two_pass = settings.two_pass && settings.encoder.supports_two_pass();
 
     if use_two_pass {
@@ -886,7 +1320,7 @@ pub fn build_encode_plan(
             .collect();
 
         let mut pass1 = Vec::with_capacity(22);
-        push_base_args(&mut pass1, &input_str, scale_filter.as_deref(), trim);
+        push_base_args(&mut pass1, input_str, scale_filter.as_deref(), trim);
         pass1.extend([
             "-c:v".to_string(),
             settings.encoder.codec_arg().to_string(),
@@ -902,7 +1336,7 @@ pub fn build_encode_plan(
         ]);
 
         let mut pass2 = Vec::with_capacity(24);
-        push_base_args(&mut pass2, &input_str, scale_filter.as_deref(), trim);
+        push_base_args(&mut pass2, input_str, scale_filter.as_deref(), trim);
         pass2.extend([
             "-c:v".to_string(),
             settings.encoder.codec_arg().to_string(),
@@ -929,13 +1363,12 @@ pub fn build_encode_plan(
                     work_dir: Some(temp_dir),
                 },
             ],
-            output_path: abs_output,
             video_kbps: Some(video_kbps),
             cleanup_files,
         })
     } else {
         let mut args = Vec::with_capacity(26);
-        push_base_args(&mut args, &input_str, scale_filter.as_deref(), trim);
+        push_base_args(&mut args, input_str, scale_filter.as_deref(), trim);
         args.push("-c:v".to_string());
         args.push(settings.encoder.codec_arg().to_string());
 
@@ -967,7 +1400,6 @@ pub fn build_encode_plan(
                 args,
                 work_dir: None,
             }],
-            output_path: abs_output,
             video_kbps: Some(video_kbps),
             cleanup_files: Vec::new(),
         })
@@ -1085,6 +1517,7 @@ fn parse_hms_time(s: &str) -> Option<f64> {
 
 #[derive(Debug, Clone)]
 pub struct EncodeJob {
+    pub settings: Option<EncodeSettings>,
     pub queue_index: usize,
     pub input_path: PathBuf,
     pub metadata: VideoMetadata,
@@ -1118,6 +1551,7 @@ pub enum EncoderEvent {
         queue_index: usize,
         output_path: PathBuf,
         output_size_bytes: u64,
+        replacement: Option<VideoMetadata>,
     },
     FileFailed {
         queue_index: usize,
@@ -1138,6 +1572,10 @@ pub struct EncodeHandle {
 }
 
 impl EncodeHandle {
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
@@ -1390,9 +1828,14 @@ fn run_single_pass(
     Ok(false)
 }
 
-/// Only allow FFmpeg and cancellation cleanup to touch a newly reserved file.
-fn reserve_output(plan: &mut EncodePlan) -> Result<()> {
-    let base = &plan.output_path;
+// FFmpeg only ever receives a private staging path. The final rename is the
+// sole point at which a successful job can change a user-visible destination.
+struct StagedOutput {
+    path: tempfile::TempPath,
+    destination: PathBuf,
+}
+
+fn copy_destination(base: &Path) -> Result<PathBuf> {
     let stem = base
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1403,30 +1846,133 @@ fn reserve_output(plan: &mut EncodePlan) -> Result<()> {
         .context("Invalid extension")?;
     for n in 0..10000 {
         let path = if n == 0 {
-            base.clone()
+            base.to_owned()
         } else {
             base.with_file_name(format!("{stem}_{n}.{ext}"))
         };
-        let name = path.to_str().context("Invalid output path")?;
-        match std::fs::File::create_new(&path) {
-            Ok(_) => {
-                *plan.passes.last_mut().unwrap().args.last_mut().unwrap() = name.to_owned();
-                plan.output_path = path;
-                return Ok(());
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err.into()),
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+            Err(e) => return Err(e.into()),
+            Ok(_) => continue,
         }
     }
     bail!("No free output name for {}", base.display())
 }
 
-/// Spawns a background thread that encodes a batch of videos sequentially
-/// using the explicit `ffmpeg_path`.
+impl StagedOutput {
+    fn new(job: &EncodeJob, settings: &EncodeSettings) -> Result<Self> {
+        let input = to_absolute(&job.input_path);
+        settings.validate_container(&input, &job.metadata)?;
+        let destination = if settings.overwrite_original {
+            input
+        } else {
+            let base = to_absolute(&build_output_path(
+                &input,
+                settings.output_dir.as_deref(),
+                settings.encoder,
+            ));
+            std::fs::create_dir_all(base.parent().context("Invalid output directory")?)?;
+            copy_destination(&base)?
+        };
+        let ext = destination
+            .extension()
+            .and_then(|s| s.to_str())
+            .context("Missing output extension")?;
+        let path = tempfile::Builder::new()
+            .prefix(".pakat-")
+            .suffix(&format!(".{ext}"))
+            .tempfile_in(destination.parent().context("Invalid output directory")?)?
+            .into_temp_path();
+        Ok(Self { path, destination })
+    }
+
+    fn finish(
+        mut self,
+        job: &EncodeJob,
+        settings: &EncodeSettings,
+        cancel: &AtomicBool,
+        verify: impl FnOnce(&Path) -> Result<VideoMetadata>,
+    ) -> Result<EncoderEvent> {
+        let file = std::fs::OpenOptions::new().write(true).open(&self.path)?;
+        let output_size_bytes = file.metadata()?.len();
+        anyhow::ensure!(output_size_bytes > 0, "Encoder produced an empty file");
+        file.sync_all()?;
+        drop(file);
+        let replacement = if settings.overwrite_original {
+            anyhow::ensure!(!cancel.load(Ordering::Acquire), "Cancelled");
+            let meta = verify(&self.path).context("Output verification failed")?;
+            settings.validate_container(&self.destination, &meta)?;
+            anyhow::ensure!(
+                meta.video_codec == settings.video_codec(&job.metadata)
+                    && meta.width.is_some_and(|w| w > 0)
+                    && meta.height.is_some_and(|h| h > 0)
+                    && meta.file_size_bytes == output_size_bytes
+                    && meta.has_audio == settings.audio_codec(&job.metadata).is_some()
+                    && meta.audio_codec.as_deref() == settings.audio_codec(&job.metadata),
+                "Output verification failed. The encoded streams do not match the selected settings."
+            );
+            anyhow::ensure!(
+                meta.duration_secs.is_finite()
+                    && meta.duration_secs > 0.0
+                    && meta.duration_secs + 0.5 >= job.trim.seconds() * 0.98,
+                "Output verification failed. The video appears incomplete."
+            );
+            let original = self.destination.symlink_metadata()?;
+            anyhow::ensure!(
+                original.is_file()
+                    && original.len() == job.metadata.file_size_bytes
+                    && original.modified().ok() == job.metadata.modified,
+                "The source changed or is a link. Re-add the original file before overwriting."
+            );
+            anyhow::ensure!(
+                output_size_bytes <= original.len(),
+                "Encoded output is larger than the original. Original kept. Turn off Overwrite original to save a separate copy."
+            );
+            anyhow::ensure!(!cancel.load(Ordering::Acquire), "Cancelled");
+            self.path
+                .persist(&self.destination)
+                .context("Cannot replace original")?;
+            Some(meta)
+        } else {
+            let base = to_absolute(&build_output_path(
+                &job.input_path,
+                settings.output_dir.as_deref(),
+                settings.encoder,
+            ));
+            // Resolve even late competing writers without ever replacing their files.
+            for attempt in 0..10000 {
+                anyhow::ensure!(!cancel.load(Ordering::Acquire), "Cancelled");
+                match self.path.persist_noclobber(&self.destination) {
+                    Ok(()) => break,
+                    Err(err) => {
+                        self.path = err.path;
+                        if err.error.kind() != std::io::ErrorKind::AlreadyExists
+                            && self.destination.symlink_metadata().is_err()
+                        {
+                            return Err(err.error)
+                                .context("Cannot save without overwriting an existing file");
+                        }
+                        anyhow::ensure!(attempt < 9999, "Too many competing output files");
+                        self.destination = copy_destination(&base)?;
+                    }
+                }
+            }
+            None
+        };
+        Ok(EncoderEvent::FileCompleted {
+            queue_index: job.queue_index,
+            output_path: self.destination,
+            output_size_bytes,
+            replacement,
+        })
+    }
+}
+
 pub fn spawn_encode_batch(
     jobs: Vec<EncodeJob>,
     settings: EncodeSettings,
     ffmpeg_path: PathBuf,
+    ffprobe_path: PathBuf,
     repaint: Arc<dyn Fn() + Send + Sync>,
 ) -> EncodeHandle {
     let (tx, rx) = mpsc::channel();
@@ -1435,136 +1981,86 @@ pub fn spawn_encode_batch(
 
     let worker = thread::spawn(move || {
         let batch_total = jobs.len();
-        let mut completed = 0usize;
-        let mut failed = 0usize;
-        let mut was_cancelled = false;
-
-        for (i, job) in jobs.into_iter().enumerate() {
-            if cancel_worker.load(Ordering::Relaxed) {
-                was_cancelled = true;
+        let mut completed = 0;
+        let mut failed = 0;
+        for (i, job) in jobs.iter().enumerate() {
+            let mut effective = job.settings.clone().unwrap_or_else(|| settings.clone());
+            effective.overwrite_original = settings.overwrite_original;
+            effective.output_dir = settings.output_dir.clone();
+            let settings = &effective;
+            if cancel_worker.load(Ordering::Acquire) {
                 break;
             }
-
-            let file_name = job
-                .input_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| job.input_path.display().to_string());
-
-            let mut plan =
-                match build_encode_plan(&job.input_path, &job.metadata, &settings, job.trim) {
-                    Ok(p) => p,
-                    Err(err) => {
-                        failed += 1;
-                        let _ = tx.send(EncoderEvent::FileFailed {
-                            queue_index: job.queue_index,
-                            error: err.to_string(),
-                        });
-                        repaint();
-                        continue;
-                    }
-                };
-
-            if let Some(parent) = plan.output_path.parent()
-                && let Err(err) = std::fs::create_dir_all(parent)
-            {
-                failed += 1;
-                let _ = tx.send(EncoderEvent::FileFailed {
+            let encode = || -> Result<EncoderEvent> {
+                let output = StagedOutput::new(job, settings)?;
+                let plan = build_encode_plan(
+                    &job.input_path,
+                    &output.path,
+                    &job.metadata,
+                    settings,
+                    job.trim,
+                )?;
+                let _ = tx.send(EncoderEvent::FileStarted {
                     queue_index: job.queue_index,
-                    error: format!(
-                        "Could not create output folder '{}': {err}",
-                        parent.display()
-                    ),
+                    batch_pos: i + 1,
+                    batch_total,
+                    file_name: job
+                        .input_path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                    output_path: output.destination.clone(),
                 });
+                let _ = tx.send(EncoderEvent::StderrLine(format!(
+                    "Target video bitrate: {}",
+                    plan.video_kbps
+                        .map(|k| format!("{k} kbps"))
+                        .unwrap_or_else(|| "stream copy".to_string())
+                )));
                 repaint();
-                continue;
-            }
-
-            if let Err(err) = reserve_output(&mut plan) {
-                failed += 1;
-                let _ = tx.send(EncoderEvent::FileFailed {
-                    queue_index: job.queue_index,
-                    error: format!("Cannot reserve output: {err}"),
+                let result = plan.passes.iter().try_for_each(|pass| {
+                    let cancelled = run_single_pass(
+                        &ffmpeg_path,
+                        pass,
+                        job.trim.seconds(),
+                        &cancel_worker,
+                        &tx,
+                        repaint.as_ref(),
+                    )?;
+                    anyhow::ensure!(!cancelled, "Cancelled");
+                    Ok::<_, anyhow::Error>(())
                 });
-                repaint();
-                continue;
-            }
-
-            let _ = tx.send(EncoderEvent::FileStarted {
-                queue_index: job.queue_index,
-                batch_pos: i + 1,
-                batch_total,
-                file_name,
-                output_path: plan.output_path.clone(),
-            });
-            let _ = tx.send(EncoderEvent::StderrLine(format!(
-                "Target video bitrate: {}",
-                plan.video_kbps
-                    .map(|k| format!("{k} kbps"))
-                    .unwrap_or_else(|| "stream copy".to_string())
-            )));
-            repaint();
-
-            let mut file_error: Option<String> = None;
-            let mut file_cancelled = false;
-
-            for pass in &plan.passes {
-                match run_single_pass(
-                    &ffmpeg_path,
-                    pass,
-                    job.trim.seconds(),
-                    &cancel_worker,
-                    &tx,
-                    repaint.as_ref(),
-                ) {
-                    Ok(true) => {
-                        file_cancelled = true;
-                        break;
-                    }
-                    Ok(false) => {}
-                    Err(err) => {
-                        file_error = Some(err.to_string());
-                        break;
+                cleanup_paths(&plan.cleanup_files);
+                result?;
+                output.finish(job, settings, &cancel_worker, |path| {
+                    probe(path, &ffprobe_path, true)
+                })
+            };
+            let event = match encode() {
+                Ok(event) => {
+                    completed += 1;
+                    event
+                }
+                Err(_) if cancel_worker.load(Ordering::Acquire) => break,
+                Err(err) => {
+                    failed += 1;
+                    EncoderEvent::FileFailed {
+                        queue_index: job.queue_index,
+                        error: format!("{err:#}"),
                     }
                 }
-            }
-
-            cleanup_paths(&plan.cleanup_files);
-
-            if file_cancelled {
-                was_cancelled = true;
-                let _ = std::fs::remove_file(&plan.output_path);
-                break;
-            } else if let Some(error) = file_error {
-                failed += 1;
-                let _ = std::fs::remove_file(&plan.output_path);
-                let _ = tx.send(EncoderEvent::FileFailed {
-                    queue_index: job.queue_index,
-                    error,
-                });
-                repaint();
-            } else {
-                completed += 1;
-                let output_size_bytes = std::fs::metadata(&plan.output_path)
-                    .map(|m| m.len())
-                    .unwrap_or(0);
-                let _ = tx.send(EncoderEvent::FileCompleted {
-                    queue_index: job.queue_index,
-                    output_path: plan.output_path,
-                    output_size_bytes,
-                });
-                repaint();
-            }
+            };
+            let _ = tx.send(event);
+            repaint();
         }
-
         let _ = tx.send(EncoderEvent::BatchFinished {
             completed,
             failed,
-            cancelled: was_cancelled,
+            cancelled: cancel_worker.load(Ordering::Acquire),
         });
         repaint();
     });
-
     EncodeHandle {
         rx,
         cancel,
@@ -1576,6 +2072,91 @@ pub fn spawn_encode_batch(
 mod tests {
     use super::*;
 
+    #[test]
+    fn sample_preserves_bitrate_and_never_overwrites() {
+        let meta = sample_meta();
+        let full = Trim::full(60.0);
+        let sample = Trim {
+            start_ms: 17000,
+            end_ms: 22000,
+        };
+        for method in [Method::Size, Method::Percentage] {
+            let settings = EncodeSettings {
+                method,
+                frame_rate: FrameRate::Fps30,
+                overwrite_original: true,
+                ..Default::default()
+            };
+            let test = settings
+                .for_sample(&meta, full, sample, PathBuf::from("samples"))
+                .unwrap();
+            assert!(!test.overwrite_original);
+            assert_eq!(test.output_dir, Some(PathBuf::from("samples")));
+            assert_eq!(test.frame_rate, settings.frame_rate);
+            assert_eq!(
+                test.bitrate(&meta, sample).unwrap().video_kbps_rounded,
+                settings.bitrate(&meta, full).unwrap().video_kbps_rounded
+            );
+        }
+    }
+
+    #[test]
+    fn presets_rates_and_quality_warning_follow_effective_output() {
+        let mut settings = EncodeSettings::default();
+        let mut meta = sample_meta();
+        meta.frame_rate = Some(60.0);
+        for (preset, percent) in [
+            (Preset::HighQuality, 75),
+            (Preset::Balanced, 50),
+            (Preset::SmallFile, 25),
+        ] {
+            settings.apply_preset(preset);
+            assert_eq!(settings.percent, percent);
+            assert_eq!(settings.preset, preset);
+            assert_eq!(settings.method, Method::Percentage);
+        }
+        settings.size_mb = "1".into();
+        settings.method = Method::Size;
+        settings.resolution = Resolution::Original;
+        settings.frame_rate = FrameRate::Original;
+        assert!(
+            settings
+                .low_quality_warning(&meta, Trim::full(60.0))
+                .is_some()
+        );
+        settings.size_mb = "100".into();
+        assert!(
+            settings
+                .low_quality_warning(&meta, Trim::full(60.0))
+                .is_none()
+        );
+        for encoder in [Encoder::H264X264, Encoder::Av1Nvenc, Encoder::Rewrap] {
+            settings.encoder = encoder;
+            settings.resolution = Resolution::P720;
+            settings.frame_rate = FrameRate::Fps30;
+            let plan = build_encode_plan(
+                Path::new("input.mp4"),
+                Path::new("out.mp4"),
+                &meta,
+                &settings,
+                Trim::full(60.0),
+            )
+            .unwrap();
+            for pass in &plan.passes {
+                assert_eq!(
+                    pass.args
+                        .windows(2)
+                        .any(|w| w == ["-vf", "scale=-2:720,fps=30"]),
+                    encoder != Encoder::Rewrap
+                );
+            }
+            if encoder == Encoder::Av1Nvenc {
+                assert_eq!(plan.passes.len(), 1);
+                assert!(plan.passes[0].args.iter().any(|a| a == "av1_nvenc"));
+            }
+        }
+    }
+
     fn sample_meta() -> VideoMetadata {
         VideoMetadata {
             duration_secs: 60.0,
@@ -1583,6 +2164,9 @@ mod tests {
             height: Some(1080),
             video_codec: "h264".to_string(),
             file_size_bytes: 50 * 1024 * 1024,
+            modified: None,
+            container: None,
+            frame_rate: None,
             audio_codec: Some("aac".to_string()),
             audio_bitrate_kbps: Some(192.0),
             has_audio: true,
@@ -1602,9 +2186,62 @@ mod tests {
         for mb in [50, 100] {
             meta.file_size_bytes = mb * 1024 * 1024;
             let expected = calculate_bitrate(mb as f64 / 5.0, 30.0, 128.0).unwrap();
-            let plan = build_encode_plan(Path::new("clip.mp4"), &meta, &settings, trim).unwrap();
+            let plan = build_encode_plan(
+                Path::new("clip.mp4"),
+                Path::new("out.mp4"),
+                &meta,
+                &settings,
+                trim,
+            )
+            .unwrap();
             assert_eq!(plan.video_kbps, Some(expected.video_kbps_rounded));
         }
+    }
+
+    #[test]
+    fn copied_audio_and_fallback_are_included_in_trimmed_plans() {
+        let mut meta = sample_meta();
+        let mut settings = EncodeSettings {
+            method: Method::Percentage,
+            percent: 50,
+            audio_mode: AudioMode::Copy,
+            ..Default::default()
+        };
+        let trim = Trim {
+            start_ms: 15000,
+            end_ms: 45000,
+        };
+        let rate = settings.bitrate(&meta, trim).unwrap();
+        assert_eq!(rate.target_mb, 12.5);
+        assert_eq!(rate.audio_kbps, 192.0);
+        assert_eq!(rate.duration_secs, 30.0);
+        assert!((12.49..=12.5).contains(&rate.estimated_mb()));
+        let plan = build_encode_plan(
+            Path::new("clip.mp4"),
+            Path::new("out.mp4"),
+            &meta,
+            &settings,
+            trim,
+        )
+        .unwrap();
+        assert_eq!(plan.video_kbps, Some(rate.video_kbps_rounded));
+        assert!(
+            plan.passes
+                .last()
+                .unwrap()
+                .args
+                .windows(2)
+                .any(|w| w == ["-c:a", "copy"])
+        );
+        meta.audio_bitrate_kbps = None;
+        let fallback = settings.bitrate(&meta, trim).unwrap();
+        assert_eq!(fallback.audio_kbps, 128.0);
+        assert!(fallback.video_kbps_rounded > rate.video_kbps_rounded);
+        settings.audio_mode = AudioMode::Mute;
+        assert_eq!(settings.bitrate(&meta, trim).unwrap().audio_kbps, 0.0);
+        settings.audio_mode = AudioMode::Copy;
+        meta.has_audio = false;
+        assert_eq!(settings.bitrate(&meta, trim).unwrap().audio_kbps, 0.0);
     }
 
     #[test]
@@ -1619,16 +2256,31 @@ mod tests {
                 size_mb: "1".into(),
                 ..Default::default()
             };
-            let plan =
-                build_encode_plan(Path::new("clip.mp4"), &sample_meta(), &settings, trim).unwrap();
-            assert_eq!(plan.video_kbps, (!encoder.is_rewrap()).then_some(656));
+            let plan = build_encode_plan(
+                Path::new("clip.mp4"),
+                Path::new("out.mp4"),
+                &sample_meta(),
+                &settings,
+                trim,
+            )
+            .unwrap();
+            assert_eq!(plan.video_kbps, (!encoder.is_rewrap()).then_some(675));
             for pass in plan.passes {
                 assert!(
                     pass.args
                         .windows(3)
-                        .any(|w| w == ["-ss", "00:00:01.234", "-i"])
+                        .any(|w| w == ["-ss", "00:00:01.234", "-protocol_whitelist"])
                 );
                 assert!(pass.args.windows(2).any(|w| w == ["-t", "00:00:10.000"]));
+                for (index, arg) in pass.args.iter().enumerate() {
+                    if arg == "-i" {
+                        assert!(index >= 2);
+                        assert_eq!(
+                            &pass.args[index - 2..index],
+                            ["-protocol_whitelist", "file,pipe"]
+                        );
+                    }
+                }
             }
         }
     }
@@ -1636,12 +2288,212 @@ mod tests {
     fn jobs(dir: &Path) -> Vec<EncodeJob> {
         (0..2)
             .map(|queue_index| EncodeJob {
+                settings: None,
                 queue_index,
                 input_path: dir.join(format!("clip{queue_index}.mp4")),
                 metadata: sample_meta(),
                 trim: Trim::full(60.0),
             })
             .collect()
+    }
+
+    #[test]
+    fn copy_names_and_late_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = jobs(dir.path()).remove(0);
+        job.input_path = dir.path().join("family.trip.MOV");
+        let settings = EncodeSettings::default();
+        assert!(!settings.overwrite_original);
+        let first = StagedOutput::new(&job, &settings).unwrap();
+        let existing = dir.path().join("family.trip_compressed.mp4");
+        assert_eq!(first.destination, existing);
+        std::fs::write(&existing, b"other writer").unwrap();
+        std::fs::write(&first.path, b"encoded").unwrap();
+        let reserved = dir.path().join("family.trip_compressed_1.mp4");
+        std::fs::write(&reserved, b"another output").unwrap();
+        let event = first
+            .finish(&job, &settings, &AtomicBool::new(false), |_| unreachable!())
+            .unwrap();
+        let saved = dir.path().join("family.trip_compressed_2.mp4");
+        assert!(
+            matches!(event, EncoderEvent::FileCompleted { output_path, .. } if output_path == saved)
+        );
+        assert_eq!(std::fs::read(&saved).unwrap(), b"encoded");
+        assert_eq!(std::fs::read(existing).unwrap(), b"other writer");
+        assert_eq!(std::fs::read(reserved).unwrap(), b"another output");
+        assert_eq!(
+            StagedOutput::new(&job, &settings).unwrap().destination,
+            dir.path().join("family.trip_compressed_3.mp4")
+        );
+    }
+
+    #[test]
+    fn overwrite_only_commits_after_verification_and_cancel_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = jobs(dir.path()).remove(0);
+        job.input_path = dir.path().join("original.MOV");
+        std::fs::write(&job.input_path, b"original").unwrap();
+        job.metadata.file_size_bytes = 8;
+        job.metadata.modified = job.input_path.metadata().unwrap().modified().ok();
+        let settings = EncodeSettings {
+            overwrite_original: true,
+            output_dir: Some(dir.path().join("unused")),
+            ..Default::default()
+        };
+        for case in [
+            "probe error",
+            "wrong codec",
+            "short output",
+            "cancel",
+            "larger output",
+            "success",
+        ] {
+            let output = StagedOutput::new(&job, &settings).unwrap();
+            assert_eq!(output.destination, job.input_path);
+            assert_eq!(output.path.parent(), job.input_path.parent());
+            assert_eq!(output.path.extension(), job.input_path.extension());
+            let cancel = AtomicBool::new(false);
+            let bytes: &[u8] = if case == "larger output" {
+                b"replacement"
+            } else {
+                b"encoded"
+            };
+            std::fs::write(&output.path, bytes).unwrap();
+            let result = output.finish(&job, &settings, &cancel, |path| {
+                assert_eq!(std::fs::read(path)?, bytes);
+                assert_eq!(std::fs::read(&job.input_path)?, b"original");
+                let mut meta = sample_meta();
+                meta.file_size_bytes = path.metadata()?.len();
+                match case {
+                    "probe error" => bail!("invalid file"),
+                    "wrong codec" => meta.video_codec = "rawvideo".into(),
+                    "short output" => meta.duration_secs = 2.0,
+                    "cancel" => cancel.store(true, Ordering::Release),
+                    _ => (),
+                }
+                Ok(meta)
+            });
+            if case == "larger output" {
+                assert!(
+                    result
+                        .as_ref()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("larger than the original")
+                );
+            }
+            assert_eq!(result.is_ok(), case == "success", "{case}: {result:?}");
+            let expected = if case == "success" {
+                "encoded"
+            } else {
+                "original"
+            };
+            assert_eq!(std::fs::read_to_string(&job.input_path).unwrap(), expected);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn abandoned_or_stale_overwrite_preserves_source_and_cleans_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = jobs(dir.path()).remove(0);
+        std::fs::write(&job.input_path, b"original").unwrap();
+        job.metadata.file_size_bytes = 8;
+        job.metadata.modified = job.input_path.metadata().unwrap().modified().ok();
+        let settings = EncodeSettings {
+            overwrite_original: true,
+            ..Default::default()
+        };
+        // Encoder errors unwind the staged output before verification or commit.
+        let output = StagedOutput::new(&job, &settings).unwrap();
+        std::fs::write(&output.path, b"partial").unwrap();
+        drop(output);
+        assert_eq!(std::fs::read(&job.input_path).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        let output = StagedOutput::new(&job, &settings).unwrap();
+        std::fs::write(&output.path, b"replacement").unwrap();
+        std::fs::write(&job.input_path, b"changed since probing").unwrap();
+        let result = output.finish(&job, &settings, &AtomicBool::new(false), |path| {
+            let mut meta = sample_meta();
+            meta.file_size_bytes = path.metadata()?.len();
+            Ok(meta)
+        });
+        assert!(result.unwrap_err().to_string().contains("source changed"));
+        assert_eq!(
+            std::fs::read(&job.input_path).unwrap(),
+            b"changed since probing"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_original_survives_replacement_failure() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = jobs(dir.path()).remove(0);
+        std::fs::write(&job.input_path, b"original").unwrap();
+        job.metadata.file_size_bytes = 8;
+        job.metadata.modified = job.input_path.metadata().unwrap().modified().ok();
+        let settings = EncodeSettings {
+            overwrite_original: true,
+            ..Default::default()
+        };
+        let output = StagedOutput::new(&job, &settings).unwrap();
+        std::fs::write(&output.path, b"encoded").unwrap();
+        // Permit metadata reads, but deny Windows' delete/rename sharing.
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&job.input_path)
+            .unwrap();
+        let result = output.finish(&job, &settings, &AtomicBool::new(false), |path| {
+            let mut meta = sample_meta();
+            meta.file_size_bytes = path.metadata()?.len();
+            Ok(meta)
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Cannot replace original")
+        );
+        drop(locked);
+        assert_eq!(std::fs::read(&job.input_path).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn incompatible_container_blocks_only_overwrite() {
+        let webm = Path::new("movie.WEBM");
+        let mut settings = EncodeSettings::default();
+        let mut meta = sample_meta();
+        settings.validate_container(webm, &meta).unwrap();
+        settings.overwrite_original = true;
+        for encoder in Encoder::ALL {
+            settings.encoder = encoder;
+            assert!(
+                settings
+                    .validate_container(webm, &meta)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(".webm")
+            );
+        }
+        meta.video_codec = "vp9".into();
+        meta.audio_codec = Some("opus".into());
+        settings.validate_container(webm, &meta).unwrap();
+        settings.encoder = Encoder::H265Nvenc;
+        assert!(
+            settings
+                .validate_container(Path::new("x.avi"), &meta)
+                .is_err()
+        );
+        settings
+            .validate_container(Path::new("x.mkv"), &meta)
+            .unwrap();
     }
 
     #[test]
@@ -1654,6 +2506,7 @@ mod tests {
             jobs(&dir),
             Default::default(),
             dir.join("missing-encoder"),
+            dir.join("missing-probe"),
             Arc::new(|| {}),
         );
         let mut order = Vec::new();
@@ -1689,6 +2542,7 @@ mod tests {
             jobs(&dir),
             Default::default(),
             dir.join("missing-encoder"),
+            dir.join("missing-probe"),
             Arc::new(move || {
                 if first.swap(false, Ordering::Relaxed) {
                     worker_gate.wait();
@@ -1721,6 +2575,156 @@ mod tests {
 
     #[test]
     #[ignore = "requires ffmpeg and ffprobe in ffmpeg-bin"]
+    fn real_frame_index_samples_rates_and_available_nvenc() {
+        let tool = to_absolute(Path::new("ffmpeg-bin/ffmpeg.exe"));
+        let probe = to_absolute(Path::new("ffmpeg-bin/ffprobe.exe"));
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("source.mp4");
+        assert!(
+            prepare_command(&tool)
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=320x180:rate=60:duration=6",
+                    "-c:v",
+                    "libx264",
+                    "-crf",
+                    "18",
+                ])
+                .arg(&input)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let original = std::fs::read(&input).unwrap();
+        let meta = probe_video(&input, &probe).unwrap();
+        let times = frame_timestamps(&probe, &input, &AtomicBool::new(false)).unwrap();
+        assert_eq!(times.len(), 360);
+        assert_eq!(&times[..4], &[0, 16, 33, 50]);
+        assert!(frame_timestamps(&probe, &input, &AtomicBool::new(true)).is_err());
+        let full = Trim::full(meta.duration_secs);
+        let sample = Trim {
+            start_ms: 1000,
+            end_ms: 6000,
+        };
+        let defaults = EncodeSettings {
+            size_mb: "1".into(),
+            overwrite_original: true,
+            ..Default::default()
+        };
+        let mut jobs = Vec::new();
+        for (queue_index, frame_rate) in
+            [FrameRate::Fps30, FrameRate::Fps60].into_iter().enumerate()
+        {
+            let mut settings = defaults
+                .for_sample(&meta, full, sample, dir.path().to_owned())
+                .unwrap();
+            settings.frame_rate = frame_rate;
+            jobs.push(EncodeJob {
+                queue_index,
+                input_path: input.clone(),
+                metadata: meta.clone(),
+                trim: sample,
+                settings: Some(settings),
+            });
+        }
+        let mut settings = defaults.clone();
+        settings.overwrite_original = false;
+        settings.output_dir = Some(dir.path().to_owned());
+        let handle =
+            spawn_encode_batch(jobs, settings, tool.clone(), probe.clone(), Arc::new(|| {}));
+        let events: Vec<_> = handle.rx.iter().collect();
+        assert!(
+            matches!(
+                events.last(),
+                Some(EncoderEvent::BatchFinished {
+                    completed: 2,
+                    failed: 0,
+                    cancelled: false
+                })
+            ),
+            "{events:?}"
+        );
+        for event in events {
+            if let EncoderEvent::FileCompleted {
+                output_path,
+                queue_index,
+                ..
+            } = event
+            {
+                let output = probe_video(&output_path, &probe).unwrap();
+                assert!((output.duration_secs - 5.0).abs() < 0.05);
+                assert_eq!(
+                    output.frame_rate,
+                    Some(if queue_index == 0 { 30.0 } else { 60.0 })
+                );
+            }
+        }
+        assert_eq!(std::fs::read(&input).unwrap(), original);
+        for encoder in [Encoder::H264Nvenc, Encoder::H265Nvenc, Encoder::Av1Nvenc] {
+            let available = encoder_available(&tool, encoder);
+            println!("{} hardware available: {available}", encoder.label());
+            if !available {
+                continue;
+            }
+            let output_dir = tempfile::tempdir().unwrap();
+            let mut settings = defaults
+                .for_sample(&meta, full, sample, output_dir.path().to_owned())
+                .unwrap();
+            settings.encoder = encoder;
+            let job = EncodeJob {
+                queue_index: 0,
+                input_path: input.clone(),
+                metadata: meta.clone(),
+                trim: sample,
+                settings: None,
+            };
+            let handle = spawn_encode_batch(
+                vec![job],
+                settings,
+                tool.clone(),
+                probe.clone(),
+                Arc::new(|| {}),
+            );
+            let events: Vec<_> = handle.rx.iter().collect();
+            assert!(
+                matches!(
+                    events.last(),
+                    Some(EncoderEvent::BatchFinished {
+                        completed: 1,
+                        failed: 0,
+                        ..
+                    })
+                ),
+                "{events:?}"
+            );
+            let path = events
+                .iter()
+                .find_map(|event| {
+                    if let EncoderEvent::FileCompleted { output_path, .. } = event {
+                        Some(output_path)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap();
+            let output = probe_video(path, &probe).unwrap();
+            assert_eq!(
+                output.video_codec,
+                match encoder {
+                    Encoder::H264Nvenc => "h264",
+                    Encoder::H265Nvenc => "hevc",
+                    _ => "av1",
+                }
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg and ffprobe in ffmpeg-bin"]
     fn real_trim_previews_and_two_pass_batch() {
         let tool = to_absolute(Path::new("ffmpeg-bin/ffmpeg.exe"));
         let probe = to_absolute(Path::new("ffmpeg-bin/ffprobe.exe"));
@@ -1738,7 +2742,9 @@ mod tests {
                     "-i",
                     "testsrc2=size=320x180:rate=25:duration=3",
                     "-c:v",
-                    "libx264"
+                    "libx264",
+                    "-crf",
+                    "0"
                 ])
                 .arg(&input)
                 .status()
@@ -1758,7 +2764,13 @@ mod tests {
             size_mb: "1".into(),
             ..Default::default()
         };
-        let handle = spawn_encode_batch(batch, settings, tool, Arc::new(|| {}));
+        let handle = spawn_encode_batch(
+            batch.clone(),
+            settings.clone(),
+            tool.clone(),
+            probe.clone(),
+            Arc::new(|| {}),
+        );
         let events: Vec<_> = handle.rx.iter().collect();
         assert!(
             matches!(
@@ -1774,6 +2786,41 @@ mod tests {
         let output = dir.join("clip1_compressed.mp4");
         let meta = probe_video(&output, &probe).unwrap();
         assert!((meta.duration_secs - 2.0).abs() < 0.05);
+        let original = std::fs::read(&input).unwrap();
+        let settings = EncodeSettings {
+            overwrite_original: true,
+            ..settings
+        };
+        for verify in [dir.join("missing-probe"), probe.clone()] {
+            let handle = spawn_encode_batch(
+                vec![batch[1].clone()],
+                settings.clone(),
+                tool.clone(),
+                verify.clone(),
+                Arc::new(|| {}),
+            );
+            let events: Vec<_> = handle.rx.iter().collect();
+            if verify == probe {
+                assert!(
+                    matches!(
+                        events.last(),
+                        Some(EncoderEvent::BatchFinished {
+                            completed: 1,
+                            failed: 0,
+                            cancelled: false
+                        })
+                    ),
+                    "{events:?}"
+                );
+                assert!((probe_video(&input, &probe).unwrap().duration_secs - 2.0).abs() < 0.05);
+            } else {
+                assert!(matches!(
+                    events.last(),
+                    Some(EncoderEvent::BatchFinished { failed: 1, .. })
+                ));
+                assert_eq!(std::fs::read(&input).unwrap(), original);
+            }
+        }
         std::fs::remove_file(input).unwrap();
         std::fs::remove_file(output).unwrap();
         std::fs::remove_dir(dir).unwrap();
@@ -1783,13 +2830,15 @@ mod tests {
     fn parses_ffprobe_json_accurately() {
         let json = r#"{
             "streams": [
-                { "codec_type": "video", "codec_name": "hevc", "width": 1920, "height": 1080 },
+                { "codec_type": "video", "codec_name": "hevc", "avg_frame_rate": "60000/1001", "width": 1920, "height": 1080 },
                 { "codec_type": "audio", "codec_name": "aac", "bit_rate": "128000" }
             ],
-            "format": { "duration": "125.5", "size": "20971520" }
+            "format": { "format_name": "matroska,webm", "duration": "125.5", "size": "20971520" }
         }"#;
         let meta = parse_ffprobe_json(json, 0).expect("valid ffprobe json");
         assert!((meta.duration_secs - 125.5).abs() < 1e-6);
+        assert_eq!(meta.container.as_deref(), Some("matroska,webm"));
+        assert!((meta.frame_rate.unwrap() - 59.94).abs() < 0.001);
         assert_eq!(meta.width, Some(1920));
         assert_eq!(meta.height, Some(1080));
         assert_eq!(meta.video_codec, "hevc");
@@ -1821,9 +2870,12 @@ mod tests {
             audio_mode: AudioMode::Kbps128,
             resolution: Resolution::P720,
             output_dir: None,
+            overwrite_original: false,
+            ..Default::default()
         };
         let plan = build_encode_plan(
             Path::new("input.mp4"),
+            Path::new("out.mp4"),
             &sample_meta(),
             &settings,
             Trim::full(60.0),
@@ -1849,9 +2901,12 @@ mod tests {
             audio_mode: AudioMode::Kbps128,
             resolution: Resolution::Original,
             output_dir: None,
+            overwrite_original: false,
+            ..Default::default()
         };
         let plan = build_encode_plan(
             Path::new("input.mp4"),
+            Path::new("out.mp4"),
             &sample_meta(),
             &settings,
             Trim::full(60.0),
@@ -1875,9 +2930,12 @@ mod tests {
             audio_mode: AudioMode::Mute,
             resolution: Resolution::Original,
             output_dir: None,
+            overwrite_original: false,
+            ..Default::default()
         };
         let plan = build_encode_plan(
             Path::new("input.mp4"),
+            Path::new("out.mp4"),
             &sample_meta(),
             &settings,
             Trim::full(60.0),
@@ -1907,6 +2965,7 @@ mod tests {
         };
         let plan = build_encode_plan(
             Path::new("clip.mkv"),
+            Path::new("out.mkv"),
             &sample_meta(),
             &settings,
             Trim::full(60.0),
@@ -1915,7 +2974,7 @@ mod tests {
         assert_eq!(plan.passes.len(), 1);
         assert!(plan.passes[0].args.windows(2).any(|w| w == ["-c", "copy"]));
         assert!(
-            plan.output_path
+            build_output_path(Path::new("clip.mkv"), None, settings.encoder)
                 .to_string_lossy()
                 .ends_with("clip_compressed.mkv")
         );

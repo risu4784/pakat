@@ -12,6 +12,46 @@ const DEFAULT_BUILD_URL: &str =
     "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip";
 
 fn main() {
+    println!("cargo:rerun-if-changed=assets/pakat.ico");
+    let icon =
+        ico::IconDir::read(File::open("assets/pakat.ico").expect("assets/pakat.ico must exist"))
+            .expect("assets/pakat.ico must be a valid ICO");
+    assert!(!icon.entries().is_empty(), "assets/pakat.ico has no images");
+    for entry in icon.entries() {
+        entry
+            .decode()
+            .expect("assets/pakat.ico contains an invalid image");
+    }
+    for size in [16, 32, 48, 256] {
+        if !icon
+            .entries()
+            .iter()
+            .any(|e| e.width() == size && e.height() == size)
+        {
+            println!(
+                "cargo:warning=assets/pakat.ico is missing {size}x{size}; no replacement generated"
+            );
+        }
+    }
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        winresource::WindowsResource::new()
+            .set_icon("assets/pakat.ico")
+            .compile()
+            .expect("compile Windows icon resource");
+    }
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        for flag in [
+            "/NXCOMPAT",
+            "/DYNAMICBASE",
+            "/HIGHENTROPYVA",
+            "/DEPENDENTLOADFLAG:0x800",
+        ] {
+            println!("cargo:rustc-link-arg={flag}");
+        }
+        if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
+            println!("cargo:rustc-link-arg=/CETCOMPAT");
+        }
+    }
     println!("cargo:rerun-if-env-changed=FFMPEG_BUNDLE_DIR");
     println!("cargo:rerun-if-env-changed=FFMPEG_SOURCE_URL");
     println!("cargo:rerun-if-env-changed=FFMPEG_BUILD_URL");

@@ -1,0 +1,39 @@
+name: Build Windows release
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2025
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check and test
+        run: |
+          cargo check --locked
+          cargo test --locked
+      - name: Dependency policy
+        run: |
+          cargo install cargo-audit cargo-deny --locked
+          cargo audit
+          cargo deny check
+      - name: Build per-user installer
+        shell: pwsh
+        run: ./scripts/build-installer.ps1
+      - name: Attest release artifacts
+        uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
+        with:
+          subject-path: |
+            target/installer/pakat-v*-windows-x64.exe
+            target/installer/pakat-v*-windows-x64.exe.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pakat-windows-x64-installer
+          path: |
+            target/installer/pakat-v*-windows-x64.exe
+            target/installer/pakat-v*-windows-x64.exe.sha256
+          if-no-files-found: error

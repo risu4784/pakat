@@ -199,6 +199,7 @@ fn create_unique_temp_file(dir: &Path, file_name: &str) -> Result<(PathBuf, File
 /// verifies the SHA-256 while writing, flushes/syncs, and renames into place.
 #[cfg(any(feature = "bundled-ffmpeg", test))]
 pub fn extract_single_binary(target_dir: &Path, spec: &BundledBinarySpec<'_>) -> Result<PathBuf> {
+    crate::security::reject_links(target_dir)?;
     fs::create_dir_all(target_dir).with_context(|| {
         format!(
             "Failed to create encoder cache directory '{}'",
@@ -207,6 +208,7 @@ pub fn extract_single_binary(target_dir: &Path, spec: &BundledBinarySpec<'_>) ->
     })?;
 
     let dest = target_dir.join(spec.file_name);
+    crate::security::reject_links(&dest)?;
 
     // Verify existing cached copy before reusing.
     if dest.is_file()

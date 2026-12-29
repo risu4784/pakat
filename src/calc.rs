@@ -3,6 +3,9 @@ use anyhow::{Result, bail};
 /// Reserve 5% of net video bitrate for container overhead (moov/interleaving/headers).
 pub const CONTAINER_HEADROOM_FACTOR: f64 = 0.95;
 
+/// FFmpeg rates use decimal kilobits; the UI's MB values represent binary MiB.
+pub const KILOBITS_PER_MIB: f64 = 1_048_576.0 * 8.0 / 1000.0;
+
 /// Below this video bitrate (kbps), quality will typically be very degraded.
 pub const LOW_VIDEO_BITRATE_WARN_KBPS: f64 = 100.0;
 
@@ -20,6 +23,16 @@ pub struct BitratePlan {
     pub video_kbps_rounded: u32,
     pub headroom_kbps: f64,
     pub is_very_low: bool,
+}
+
+impl BitratePlan {
+    /// Estimate from the rounded rate passed to FFmpeg, audio and retained duration.
+    /// Reuse the conservative container allowance used to allocate the video budget;
+    /// encoder rate control and actual muxing overhead can produce a different size.
+    pub fn estimated_mb(self) -> f64 {
+        let video_with_overhead = f64::from(self.video_kbps_rounded) / CONTAINER_HEADROOM_FACTOR;
+        (video_with_overhead + self.audio_kbps) * self.duration_secs / KILOBITS_PER_MIB
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,13 +111,22 @@ impl Trim {
     pub fn seconds(self) -> f64 {
         (self.end_ms - self.start_ms) as f64 / 1000.0
     }
+
+    pub fn source_fraction(self, duration: f64) -> f64 {
+        // A full trim can be a fraction of a millisecond shorter than the probed duration.
+        if self == Self::full(duration) {
+            1.0
+        } else {
+            self.seconds() / duration
+        }
+    }
 }
 
 /// Calculates required video bitrate in kbps from target file size (MB),
 /// duration (seconds), and audio bitrate (kbps).
 ///
 /// Formula:
-/// - `total_kbps = (target_mb * 8192.0) / duration_secs`
+/// - `total_kbps = (target_mb * 1_048_576 * 8 / 1000) / duration_secs`
 /// - `video_kbps = (total_kbps - audio_kbps) * 0.95`
 pub fn calculate_bitrate(
     target_mb: f64,
@@ -121,7 +143,7 @@ pub fn calculate_bitrate(
         bail!("Audio bitrate must be zero or positive.");
     }
 
-    let total_kbps = (target_mb * 8192.0) / duration_secs;
+    let total_kbps = (target_mb * KILOBITS_PER_MIB) / duration_secs;
     let net_kbps = total_kbps - audio_kbps;
     let video_kbps = net_kbps * CONTAINER_HEADROOM_FACTOR;
 
@@ -195,10 +217,15 @@ pub fn format_eta(eta_secs: Option<f64>) -> String {
     }
 }
 
-/// Formats byte count as MiB (matching the `8192` binary MB convention used in bitrate math).
+/// Formats a size in the UI's binary MB units, always with two decimals.
+pub fn format_mb(mb: f64) -> String {
+    format!("{mb:.2} MB")
+}
+
+/// Formats byte count as MiB, labelled MB for consistency with the existing UI.
 pub fn format_bytes_mb(bytes: u64) -> String {
     let mb = bytes as f64 / (1024.0 * 1024.0);
-    format!("{mb:.2} MB")
+    format_mb(mb)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,13 +252,7 @@ pub fn percentage_mb(bytes: u64, percent: u8, duration: f64, trim: Trim) -> Resu
     if !(1..=99).contains(&percent) || bytes == 0 {
         bail!("Percentage needs a known source size and a value from 1 to 99%.");
     }
-    // A full trim can be a fraction of a millisecond shorter than the probed duration.
-    let fraction = if trim == Trim::full(duration) {
-        1.0
-    } else {
-        trim.seconds() / duration
-    };
-    Ok(bytes as f64 / 1_048_576.0 * f64::from(percent) / 100.0 * fraction)
+    Ok(bytes as f64 / 1_048_576.0 * f64::from(percent) / 100.0 * trim.source_fraction(duration))
 }
 
 #[cfg(test)]
@@ -258,8 +279,8 @@ mod tests {
             assert!(parse_target_mb(raw).is_err(), "{raw}");
         }
         assert_eq!(parse_target_mb("025").unwrap(), 25.0);
-        assert!(calculate_bitrate(1.0, 8192.0, 0.0).is_err());
-        assert!(calculate_bitrate(1.0, 64.0, 128.0).is_err());
+        assert!(calculate_bitrate(1.0, KILOBITS_PER_MIB * 2.0, 0.0).is_err());
+        assert!(calculate_bitrate(1.0, KILOBITS_PER_MIB / 128.0, 128.0).is_err());
         assert!(calculate_bitrate(u32::MAX as f64, 1.0, 0.0).is_err());
     }
 
@@ -310,12 +331,13 @@ mod tests {
     #[test]
     fn calculates_exact_target_bitrate_formula() {
         // 10 MB over 60 s with 128 kbps audio:
-        // total = (10 * 8192) / 60 = 1365.3333...
-        // video = (1365.3333... - 128) * 0.95 = 1175.4666...
+        // Binary MiB converted to decimal kilobits, as FFmpeg expects.
+        // total = (10 * 1048576 * 8 / 1000) / 60 = 1398.101333...
+        // video = (1398.101333... - 128) * 0.95 = 1206.596266...
         let plan = calculate_bitrate(10.0, 60.0, 128.0).expect("valid plan");
-        assert!((plan.total_kbps - 1365.333333).abs() < 1e-4);
-        assert!((plan.video_kbps - 1175.466666).abs() < 1e-4);
-        assert_eq!(plan.video_kbps_rounded, 1175);
+        assert!((plan.total_kbps - 1398.101333).abs() < 1e-4);
+        assert!((plan.video_kbps - 1206.596266).abs() < 1e-4);
+        assert_eq!(plan.video_kbps_rounded, 1206);
         assert!((plan.headroom_kbps - (plan.total_kbps - 128.0) * 0.05).abs() < 1e-4);
         assert!(!plan.is_very_low);
     }
@@ -323,7 +345,7 @@ mod tests {
     #[test]
     fn handles_zero_audio_muted() {
         let plan = calculate_bitrate(25.0, 100.0, 0.0).expect("valid plan");
-        let expected_total = (25.0 * 8192.0) / 100.0;
+        let expected_total = (25.0 * KILOBITS_PER_MIB) / 100.0;
         let expected_video = expected_total * 0.95;
         assert!((plan.total_kbps - expected_total).abs() < 1e-6);
         assert!((plan.video_kbps - expected_video).abs() < 1e-6);
@@ -383,5 +405,27 @@ mod tests {
         assert_eq!(format_eta(None), "--:--");
         assert_eq!(format_eta(Some(42.0)), "00:42");
         assert_eq!(format_bytes_mb(10 * 1024 * 1024), "10.00 MB");
+        assert_eq!(format_mb(18.459), "18.46 MB");
+        assert_eq!(format_mb(0.001), "0.00 MB");
+        assert_eq!(format_mb(50.0), "50.00 MB");
+    }
+
+    #[test]
+    fn estimates_from_commanded_rates_audio_duration_and_container_allowance() {
+        let mut plan = calculate_bitrate(10.0, 60.0, 128.0).unwrap();
+        assert!((plan.estimated_mb() - 9.995510704).abs() < 1e-8);
+        assert!(plan.estimated_mb() < plan.target_mb);
+        // Changing the commanded rate must change the estimate even at the same target.
+        plan.video_kbps_rounded = 1000;
+        assert!((plan.estimated_mb() - 8.444535105).abs() < 1e-8);
+        let full = plan.estimated_mb();
+        plan.duration_secs = 30.0;
+        assert!((plan.estimated_mb() - full / 2.0).abs() < 1e-10);
+        let with_audio = plan.estimated_mb();
+        plan.audio_kbps = 0.0;
+        // 128000 bits/s * 30s / 8 is 480000 bytes of audio.
+        assert!((with_audio - plan.estimated_mb() - 480000.0 / 1048576.0).abs() < 1e-10);
+        let video_only = 1000000.0 * 30.0 / 8.0 / 1048576.0;
+        assert!(plan.estimated_mb() > video_only);
     }
 }
